@@ -8,6 +8,8 @@ Part of the `kata-*` AI tool stack, this repository works both as a standalone p
 
 ## Preview
 
+Live demo: [token.wty-yy.top](https://token.wty-yy.top/)
+
 <table>
   <tr>
     <th width="75%">Desktop</th>
