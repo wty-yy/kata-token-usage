@@ -12,12 +12,12 @@ Live demo: [token.wty-yy.top](https://token.wty-yy.top/)
 
 <table>
   <tr>
-    <th width="75%">Desktop</th>
-    <th width="25%">Mobile</th>
+    <th width="76%">Desktop</th>
+    <th width="24%">Mobile</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/assets/desktop-en.png" alt="Desktop dashboard preview (English)" width="100%"></td>
-    <td align="center"><img src="docs/assets/mobile-en.png" alt="Mobile dashboard preview (English)" width="100%"></td>
+    <td align="center"><img src="docs/assets/desktop-en.png" alt="Desktop dashboard preview (English)" height="420"></td>
+    <td align="center"><img src="docs/assets/mobile-en.png" alt="Mobile dashboard preview (English)" height="420"></td>
   </tr>
 </table>
 
