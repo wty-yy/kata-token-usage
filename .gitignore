@@ -1,0 +1,28 @@
+# Runtime data, secrets, and local deployments
+config/
+data/
+backups/
+logs/
+runtime/
+runtime-agent/
+agent/
+state/
+client-release/
+vendor/
+.env
+.env.*
+!.env.example
+
+# Dependencies and caches
+node_modules/
+package-lock.json
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Logs, PIDs, and temporary files
+*.log
+*.pid
+*.tmp
+.DS_Store
+tmp/

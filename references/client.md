@@ -90,11 +90,11 @@ Node.js 路径变化后重新生成单元或调整 `ExecStart` 和 `PATH`。
 
 ### 同机双 Hub 共存（`--isolated` 无冲突模式）
 
-如果本机已经运行了另一个 Token Hub 的采集器（例如同时向另一个看板如 `idea.draftbench.uk` 上报，或已装有 `token-usage-agent.service` / `gemini-usage`），**不要停止或覆盖原采集器**，而是为第二个 Hub 使用独立的 `--root` 目录并加上 `--isolated`：
+如果本机已经运行了另一个 Token Hub 的采集器（例如同时向另一个看板如 `hub-b.example.com` 上报，或已装有 `token-usage-agent.service` / `gemini-usage`），**不要停止或覆盖原采集器**，而是为第二个 Hub 使用独立的 `--root` 目录并加上 `--isolated`：
 
 ```bash
 python3 "$SKILL/scripts/manage.py" client \
-  --root "$HOME/token-usage-wty-agent" \
+  --root "$HOME/token-usage-second-hub" \
   --credentials /path/to/user-agent.env \
   --device unique-device-id --name "用户提供的设备名称" \
   --isolated --install
@@ -104,7 +104,7 @@ python3 "$SKILL/scripts/manage.py" client \
 1. 在 `.env` 中写入独立的 `TOKEN_MONITOR_SHARED_DIR=<root>/tm-shared`（隔离 `agent.pid`、会话归档与锚点，避免两进程互相判定冲突或踩踏状态）；
 2. 在 `.env` 中写入独立的 `TOKSCALE_CONFIG_DIR=<root>/tokscale-cfg`（隔离 Tokscale 缓存与文件锁，同时 `agy-accounts.cjs` 优先使用该自定义目录避免重复扫描默认 IDE 缓存）；
 3. 写入 `TOKEN_MONITOR_STARTUP_JITTER_MS=60000` 错开同机多采集器重启时的并发 Tokscale 扫描峰值；
-4. 若未显式传入 `--service`，自动按目标 Hub 域名生成独立服务名（如 `token-usage-agent-token-wty-yy-top.service`），不会覆盖原有的 `token-usage-agent.service`；macOS launchd / Windows Task Scheduler 也对应使用独立标签或任务名。
+4. 若未显式传入 `--service`，自动按目标 Hub 域名生成独立服务名（如 `token-usage-agent-usage-example-com.service`），不会覆盖原有的 `token-usage-agent.service`；macOS launchd / Windows Task Scheduler 也对应使用独立标签或任务名。
 
 两套采集器对本地 AI 日志目录（Antigravity / Codex / Claude 等）均只读，互不串数据；注意**不要**把两个采集器指向**同一个** Hub，否则会在同一 Hub 中重复计数。
 
