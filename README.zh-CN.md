@@ -4,7 +4,7 @@
   <p><a href="README.md">🌎 English</a>&nbsp;&nbsp;·&nbsp;&nbsp;<strong>🇨🇳 中文</strong></p>
 </div>
 
-该仓库属于 `kata-*` AI 工具栈，同时作为独立项目与可复用 AI Skill（见 [SKILL.md](SKILL.md)）提供服务，包含零 npm 运行时依赖的 Node.js 22+ 服务端聚合中心、中英双语公开仪表盘、低开销无界面采集器与可选 Cloudflare Worker KV 边缘发布方案。
+该仓库属于 **Kata AI Tool Stack**（统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)），同时作为独立项目与可复用 AI Skill（见 [SKILL.md](SKILL.md)）提供服务，包含零 npm 运行时依赖的 Node.js 22+ 服务端聚合中心、中英双语公开仪表盘、低开销无界面采集器与可选 Cloudflare Worker KV 边缘发布方案。
 
 ## 界面预览
 
@@ -86,4 +86,4 @@ npm run once
 
 ---
 
-属于 [Kata AI Stack](https://github.com/wty-yy/kata-portal) 工具套件。
+属于 **Kata AI Tool Stack** — 完整工具栈与统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)。

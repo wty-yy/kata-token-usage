@@ -4,7 +4,7 @@
   <p><strong>🌎 English</strong>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README.zh-CN.md">🇨🇳 中文</a></p>
 </div>
 
-Part of the `kata-*` AI tool stack, this repository works both as a standalone project and as a reusable AI Skill (see [SKILL.md](SKILL.md)), shipping a zero-npm-dependency Node.js 22+ multi-user aggregation hub, bilingual public dashboard, low-overhead headless collector, and optional Cloudflare Worker KV edge publisher.
+Part of the **Kata AI Tool Stack** (unified portal: [kata-portal](https://github.com/wty-yy/kata-portal)), this repository works both as a standalone project and as a reusable AI Skill (see [SKILL.md](SKILL.md)), shipping a zero-npm-dependency Node.js 22+ multi-user aggregation hub, bilingual public dashboard, low-overhead headless collector, and optional Cloudflare Worker KV edge publisher.
 
 ## Preview
 
@@ -86,4 +86,4 @@ Both server and collector are configured via environment variables plus generate
 
 ---
 
-Part of the [Kata AI Stack](https://github.com/wty-yy/kata-portal).
+Part of the **Kata AI Tool Stack** — see the unified portal [kata-portal](https://github.com/wty-yy/kata-portal) for the full suite.
