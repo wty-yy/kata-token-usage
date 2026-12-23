@@ -74,23 +74,13 @@ Both server and collector are configured via environment variables plus generate
 | `TOKEN_MONITOR_AUTO_UPDATE` | `1` | Set to `0` to disable collector auto-updates (`updater.cjs`) |
 | `TOKEN_MONITOR_AUTO_PROXY` | `1` | Set to `0` to disable automatic local proxy discovery for AGY OAuth probes |
 
-## Layout & Testing
+## Layout
 
 - `SKILL.md` & `references/`: AI Skill guide and server, collector, and Cloudflare deployment references.
 - `scripts/`: `manage.py` (server/client/Node.js/account-alias/group management) and `pack_upstream.py` (verified upstream bundle builder).
 - `assets/app/`: Server backend (`src/`), build-free bilingual frontend (`public/`), ops scripts and Worker (`deploy/`), and tests (`tests/`).
 - `assets/client/`: Single-process headless collector (`run.cjs`, `agy-accounts.cjs`, `quota-windows.cjs`, `updater.cjs`) and unit tests.
 - `assets/versions.json` & `assets/upstream.tar.xz`: Pinned versions and SHA-256-verified upstream Hub bundle.
-
-```bash
-# Run all server, Cloudflare, auto-update, and collector tests in an isolated sandbox
-SANDBOX="$(mktemp -d)"
-python3 scripts/manage.py server --root "$SANDBOX/server" --url https://usage.example.com --user user-a=Alice --user user-b=Bob --node "$(which node)"
-(cd "$SANDBOX/server" && TZ=Asia/Shanghai node --test tests/*.test.js)
-(cd "$SANDBOX/server" && python3 tests/cf-push.test.py && python3 tests/auto-update.test.py)
-(cd assets/client && HOME="$SANDBOX/home" node --test *.test.cjs)
-rm -rf "$SANDBOX"
-```
 
 ---
 

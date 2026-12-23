@@ -74,23 +74,13 @@ npm run once
 | `TOKEN_MONITOR_AUTO_UPDATE` | `1` | 设为 `0` 关闭客户端自动更新（`updater.cjs`） |
 | `TOKEN_MONITOR_AUTO_PROXY` | `1` | 设为 `0` 关闭 AGY OAuth 探测的本机代理自动发现 |
 
-## 目录与测试
+## 目录
 
 - `SKILL.md` 与 `references/`：面向 AI Agent 与运维人员的部署、客户端、Cloudflare 发布参考文档。
 - `scripts/`：`manage.py`（服务端/客户端/Node.js/账号别名与分组管理）与 `pack_upstream.py`（上游依赖闭包打包校验）。
 - `assets/app/`：服务端源码（`src/`）、静态双语前端（`public/`）、运维脚本与 Worker（`deploy/`）及测试（`tests/`）。
 - `assets/client/`：单进程无界面采集器（`run.cjs`、`agy-accounts.cjs`、`quota-windows.cjs`、`updater.cjs`）与单元测试。
 - `assets/versions.json` 与 `assets/upstream.tar.xz`：固定版本清单及 SHA-256 校验的上游 Hub 闭包。
-
-```bash
-# 在隔离沙箱中运行全部服务端、Cloudflare、自动更新与客户端测试
-SANDBOX="$(mktemp -d)"
-python3 scripts/manage.py server --root "$SANDBOX/server" --url https://usage.example.com --user user-a=Alice --user user-b=Bob --node "$(which node)"
-(cd "$SANDBOX/server" && TZ=Asia/Shanghai node --test tests/*.test.js)
-(cd "$SANDBOX/server" && python3 tests/cf-push.test.py && python3 tests/auto-update.test.py)
-(cd assets/client && HOME="$SANDBOX/home" node --test *.test.cjs)
-rm -rf "$SANDBOX"
-```
 
 ---
 
