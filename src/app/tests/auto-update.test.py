@@ -163,6 +163,7 @@ class AutoUpdateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             live_root = Path(tmp)
             auto_update.write_state(live_root, {
+                'source': 'wty-yy/kata-token-usage@main:',
                 'etag': '"github-etag-1"',
                 'lastAppliedSha': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
                 'lastFailedSha': None,
@@ -187,12 +188,13 @@ class AutoUpdateTests(unittest.TestCase):
             url, headers, timeout = seen_requests[0]
             self.assertEqual(
                 url,
-                'https://api.github.com/repos/wty-yy/skills/commits?path=Tools%2FLLM%2Ftoken-usage%2Fassets&sha=master&per_page=1'
+                'https://api.github.com/repos/wty-yy/kata-token-usage/commits?sha=main&per_page=1'
             )
             self.assertEqual(headers.get('If-none-match'), '"github-etag-1"')
             self.assertEqual(headers.get('User-agent'), 'token-usage-auto-updater')
             self.assertEqual(timeout, 15)
             state = auto_update.read_state(live_root)
+            self.assertEqual(state['source'], 'wty-yy/kata-token-usage@main:')
             self.assertEqual(state['etag'], '"github-etag-1"')
             self.assertNotEqual(state['lastCheckedAt'], '2026-12-11T00:00:00Z')
 
@@ -201,6 +203,7 @@ class AutoUpdateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             live_root = Path(tmp)
             auto_update.write_state(live_root, {
+                'source': 'wty-yy/kata-token-usage@main:',
                 'etag': '"e1"',
                 'lastAppliedSha': '1111111111111111111111111111111111111111',
                 'lastFailedSha': failed_sha,
@@ -513,6 +516,107 @@ class AutoUpdateTests(unittest.TestCase):
             mock_restart.assert_not_called()
             self.assertEqual((live_root / 'client-release/run.cjs').read_bytes(), updated_run)
             self.assertEqual(auto_update.read_state(live_root)['lastAppliedSha'], sha_src)
+
+    def test_source_switch_resets_etag_and_sha_then_steady_state_304(self):
+        self.assertEqual(auto_update.DEFAULT_REPO, 'wty-yy/kata-token-usage')
+        self.assertEqual(auto_update.DEFAULT_BRANCH, 'main')
+        self.assertEqual(auto_update.DEFAULT_SUBPATH, '')
+
+        target_sha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            live_root, legacy_src, _ = _make_live_and_source(base)
+            src_repo = base / 'standalone_repo'
+            shutil.copytree(legacy_src / 'assets/app', src_repo / 'src/app')
+            shutil.copytree(legacy_src / 'assets/client', src_repo / 'src/client')
+            (src_repo / 'assets').mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(legacy_src / 'assets/versions.json', src_repo / 'assets/versions.json')
+
+            # 1) Legacy state with NO `source` field (from old wty-yy/skills deployment)
+            legacy_state_path = live_root / 'data/auto-update-state.json'
+            legacy_state_path.write_text(json.dumps({
+                'etag': 'W/"legacy-skills-etag"',
+                'lastAppliedSha': target_sha,
+                'lastFailedSha': target_sha,
+                'lastCheckedAt': '2026-12-11T00:00:00Z'
+            }) + '\n', encoding='utf-8')
+
+            seen_requests = []
+
+            class _Fake200Resp:
+                headers = {'ETag': '"kata-etag-1"'}
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self, _n=-1):
+                    return json.dumps([{'sha': target_sha}]).encode('utf-8')
+
+            def fake_urlopen_200(req, timeout=15):
+                seen_requests.append((req.full_url, dict(req.header_items())))
+                return _Fake200Resp()
+
+            with patch.object(auto_update, 'urlopen', side_effect=fake_urlopen_200), \
+                 patch.object(auto_update, 'fetch_assets', return_value=src_repo) as mock_fetch, \
+                 patch.object(auto_update, 'restart_service') as mock_restart:
+                rc = auto_update.main(['--root', str(live_root), '--skip-systemd'])
+
+            self.assertEqual(rc, 0)
+            mock_fetch.assert_called_once()
+            mock_restart.assert_not_called()
+            self.assertEqual(len(seen_requests), 1)
+            self.assertEqual(
+                seen_requests[0][0],
+                'https://api.github.com/repos/wty-yy/kata-token-usage/commits?sha=main&per_page=1'
+            )
+            self.assertNotIn('If-none-match', seen_requests[0][1])
+
+            state = auto_update.read_state(live_root)
+            self.assertEqual(state['source'], 'wty-yy/kata-token-usage@main:')
+            self.assertEqual(state['etag'], '"kata-etag-1"')
+            self.assertEqual(state['lastAppliedSha'], target_sha)
+            self.assertIsNone(state['lastFailedSha'])
+
+            # 2) Steady-state second run sends the new ETag and handles 304 without fetching
+            seen_304 = []
+
+            def fake_urlopen_304(req, timeout=15):
+                seen_304.append((req.full_url, dict(req.header_items())))
+                raise HTTPError(req.full_url, 304, 'Not Modified', {'ETag': '"kata-etag-1"'}, io.BytesIO(b''))
+
+            with patch.object(auto_update, 'urlopen', side_effect=fake_urlopen_304), \
+                 patch.object(auto_update, 'fetch_assets') as mock_fetch_304:
+                rc_304 = auto_update.main(['--root', str(live_root), '--skip-systemd'])
+
+            self.assertEqual(rc_304, 0)
+            mock_fetch_304.assert_not_called()
+            self.assertEqual(seen_304[0][1].get('If-none-match'), '"kata-etag-1"')
+            self.assertEqual(auto_update.read_state(live_root)['source'], 'wty-yy/kata-token-usage@main:')
+
+            # 3) Explicit old source (`wty-yy/skills@master:Tools/LLM/token-usage`) also resets ETag & SHA checks
+            auto_update.write_state(live_root, {
+                'source': 'wty-yy/skills@master:Tools/LLM/token-usage',
+                'etag': '"skills-etag-9"',
+                'lastAppliedSha': target_sha,
+                'lastFailedSha': target_sha,
+                'lastCheckedAt': '2026-12-11T00:00:00Z'
+            })
+            seen_switch = []
+
+            def fake_urlopen_switch(req, timeout=15):
+                seen_switch.append((req.full_url, dict(req.header_items())))
+                return _Fake200Resp()
+
+            with patch.object(auto_update, 'urlopen', side_effect=fake_urlopen_switch), \
+                 patch.object(auto_update, 'fetch_assets', return_value=src_repo) as mock_fetch_switch:
+                rc_switch = auto_update.main(['--root', str(live_root), '--skip-systemd'])
+
+            self.assertEqual(rc_switch, 0)
+            mock_fetch_switch.assert_called_once()
+            self.assertNotIn('If-none-match', seen_switch[0][1])
+            switched = auto_update.read_state(live_root)
+            self.assertEqual(switched['source'], 'wty-yy/kata-token-usage@main:')
+            self.assertEqual(switched['etag'], '"kata-etag-1"')
+            self.assertEqual(switched['lastAppliedSha'], target_sha)
+            self.assertIsNone(switched['lastFailedSha'])
 
 
 if __name__ == '__main__':

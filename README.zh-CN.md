@@ -75,7 +75,7 @@ npm run once
 | `HUB_PERSIST_INTERVAL_MS` | `30000` | 服务端快照落盘合并节流间隔（毫秒） |
 | `DAILY_UPLOAD_LIMIT_BYTES` | `5000000000` | 全站每日上传请求体预算（字节，按 `Asia/Shanghai` 零点重置） |
 | `AUTO_UPDATE_DISABLED` | `0` | 设为 `1` 关闭服务端定时自动更新（`deploy/auto-update.py`） |
-| `AUTO_UPDATE_REPO` | `wty-yy/skills` | 自动更新源仓库（可配合 `AUTO_UPDATE_BRANCH` / `AUTO_UPDATE_SUBPATH` 覆盖） |
+| `AUTO_UPDATE_REPO` | `wty-yy/kata-token-usage` | 自动更新源仓库（默认 `main` 分支与根路径 `""`，可配合 `AUTO_UPDATE_BRANCH` / `AUTO_UPDATE_SUBPATH` 覆盖） |
 | `TOKEN_MONITOR_INTERVAL_MS` | `3600000` | 客户端定时上传周期（毫秒，默认 1 小时） |
 | `TOKEN_MONITOR_WATCH` | `0` | 设为 `1` 开启实时文件监听（默认关闭以节约预算与 CPU） |
 | `TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED` | `1` | 设为 `0` 关闭 AGY/Codex 官方 5h/7d 配额窗口采集 |

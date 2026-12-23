@@ -75,7 +75,7 @@ Both server and collector are configured via environment variables plus generate
 | `HUB_PERSIST_INTERVAL_MS` | `30000` | Server snapshot persistence throttle interval (ms) |
 | `DAILY_UPLOAD_LIMIT_BYTES` | `5000000000` | Global daily ingest body budget in bytes (resets at `Asia/Shanghai` midnight) |
 | `AUTO_UPDATE_DISABLED` | `0` | Set to `1` to disable scheduled server auto-updates (`deploy/auto-update.py`) |
-| `AUTO_UPDATE_REPO` | `wty-yy/skills` | Upstream repo for auto-updates (override alongside `AUTO_UPDATE_BRANCH` / `AUTO_UPDATE_SUBPATH`) |
+| `AUTO_UPDATE_REPO` | `wty-yy/kata-token-usage` | Upstream repo for auto-updates (defaults to `main` / root `""`; override via `AUTO_UPDATE_BRANCH` / `AUTO_UPDATE_SUBPATH`) |
 | `TOKEN_MONITOR_INTERVAL_MS` | `3600000` | Collector upload interval in milliseconds (default 1 hour) |
 | `TOKEN_MONITOR_WATCH` | `0` | Set to `1` to enable live file watching (off by default to save budget and CPU) |
 | `TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED` | `1` | Set to `0` to disable AGY/Codex 5h/7d official quota window tracking |

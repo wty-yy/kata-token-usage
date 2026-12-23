@@ -25,9 +25,9 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None
 
-DEFAULT_REPO = 'wty-yy/skills'
-DEFAULT_BRANCH = 'master'
-DEFAULT_SUBPATH = 'Tools/LLM/token-usage'
+DEFAULT_REPO = 'wty-yy/kata-token-usage'
+DEFAULT_BRANCH = 'main'
+DEFAULT_SUBPATH = ''
 DEFAULT_SERVICE = 'token-usage'
 USER_AGENT = 'token-usage-auto-updater'
 
@@ -181,7 +181,7 @@ def validate_service(service: str) -> str:
 
 def read_state(root: Path) -> dict:
     state_file = root / 'data/auto-update-state.json'
-    base = {'etag': None, 'lastAppliedSha': None, 'lastFailedSha': None, 'lastCheckedAt': None}
+    base = {'source': None, 'etag': None, 'lastAppliedSha': None, 'lastFailedSha': None, 'lastCheckedAt': None}
     if not state_file.is_file():
         return base
     try:
@@ -1070,11 +1070,13 @@ def run_update(args) -> int:
     branch = validate_branch(os.environ.get('AUTO_UPDATE_BRANCH', DEFAULT_BRANCH))
     subpath = validate_subpath(os.environ.get('AUTO_UPDATE_SUBPATH', DEFAULT_SUBPATH))
     service = validate_service(args.service or os.environ.get('AUTO_UPDATE_SERVICE', DEFAULT_SERVICE))
+    current_source = f'{repo}@{branch}:{subpath}'
 
     with update_lock(live_root):
         state = read_state(live_root)
         checked_at = utc_now_iso()
-        new_etag = state.get('etag')
+        source_changed = (args.source_dir is None and state.get('source') != current_source)
+        new_etag = None if source_changed else state.get('etag')
         source_assets_local = None
 
         if args.source_dir is not None:
@@ -1096,9 +1098,10 @@ def run_update(args) -> int:
                 print(f'Update available from local source ({sha})')
                 return 0
         else:
-            req_etag = None if args.force else state.get('etag')
+            req_etag = None if (args.force or source_changed) else state.get('etag')
             remote = check_remote_commit(repo, branch, subpath, etag=req_etag)
             if remote['status'] == 304:
+                state['source'] = current_source
                 state['lastCheckedAt'] = checked_at
                 if remote.get('etag'):
                     state['etag'] = remote['etag']
@@ -1111,8 +1114,9 @@ def run_update(args) -> int:
             if remote.get('etag'):
                 new_etag = remote['etag']
 
-            if not args.force:
+            if not args.force and not source_changed:
                 if sha == state.get('lastAppliedSha') and validate_client_release_dir(live_root / 'client-release') is not None:
+                    state['source'] = current_source
                     state['etag'] = new_etag
                     state['lastCheckedAt'] = checked_at
                     if not args.check_only and not args.dry_run:
@@ -1120,6 +1124,7 @@ def run_update(args) -> int:
                     print(f'Already up to date ({sha})')
                     return 0
                 if sha == state.get('lastFailedSha'):
+                    state['source'] = current_source
                     state['etag'] = new_etag
                     state['lastCheckedAt'] = checked_at
                     if not args.check_only and not args.dry_run:
@@ -1153,9 +1158,11 @@ def run_update(args) -> int:
                     summary = f'Updated client-release only ({staged["client_manifest"]["version"]}) without restarting Hub'
                 else:
                     summary = f'No effective file changes for {sha}; recorded applied state'
+                if args.source_dir is None:
+                    state['source'] = current_source
                 state['etag'] = new_etag
                 state['lastAppliedSha'] = sha
-                if state.get('lastFailedSha') == sha:
+                if source_changed or state.get('lastFailedSha') == sha:
                     state['lastFailedSha'] = None
                 state['lastCheckedAt'] = checked_at
                 state['trackedRootFiles'] = sorted(staged['root_level_names'])
@@ -1193,6 +1200,10 @@ def run_update(args) -> int:
                             print(f'Rollback service restart warning: {restart_err}', file=sys.stderr)
                 except Exception as rb_error:
                     print(f'CRITICAL: Rollback restore error: {rb_error}', file=sys.stderr)
+                if args.source_dir is None:
+                    state['source'] = current_source
+                    if source_changed:
+                        state['lastAppliedSha'] = None
                 state['etag'] = new_etag
                 state['lastFailedSha'] = sha
                 state['lastCheckedAt'] = checked_at
@@ -1200,9 +1211,11 @@ def run_update(args) -> int:
                 write_state(live_root, state)
                 return 1
 
+            if args.source_dir is None:
+                state['source'] = current_source
             state['etag'] = new_etag
             state['lastAppliedSha'] = sha
-            if state.get('lastFailedSha') == sha:
+            if source_changed or state.get('lastFailedSha') == sha:
                 state['lastFailedSha'] = None
             state['lastCheckedAt'] = checked_at
             state['trackedRootFiles'] = sorted(staged['root_level_names'])
@@ -1216,6 +1229,10 @@ def run_update(args) -> int:
         except VerificationError as error:
             print(f'Verification failed for {sha}: {error}', file=sys.stderr)
             if not args.dry_run:
+                if args.source_dir is None:
+                    state['source'] = current_source
+                    if source_changed:
+                        state['lastAppliedSha'] = None
                 state['etag'] = new_etag
                 state['lastFailedSha'] = sha
                 state['lastCheckedAt'] = checked_at
