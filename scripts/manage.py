@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 SKILL = Path(__file__).resolve().parents[1]
+SRC = SKILL / 'src'
 ASSETS = SKILL / 'assets'
 VERSIONS = json.loads((ASSETS / 'versions.json').read_text(encoding='utf-8'))
 CLIENT_FILE_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*\.cjs$')
@@ -64,7 +65,7 @@ def detect_skill_commit():
 
 
 def populate_client_release(root, commit=None):
-    client_dir = ASSETS / 'client'
+    client_dir = SRC / 'client'
     release_dir = root / 'client-release'
     release_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(release_dir, 0o755)
@@ -175,9 +176,9 @@ def server(args):
     for directory in ['config', 'data', 'logs', 'backups', 'deploy/tls', 'deploy/acme']:
         (root / directory).mkdir(parents=True, exist_ok=True)
         (root / directory).chmod(0o700)
-    for file in (ASSETS / 'app').rglob('*'):
+    for file in (SRC / 'app').rglob('*'):
         if file.is_file():
-            relative = file.relative_to(ASSETS / 'app')
+            relative = file.relative_to(SRC / 'app')
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, destination)
@@ -359,7 +360,7 @@ def client(args):
         'overrides': {'tokscale': pin['binary_base']}
     }
     write(root / 'package.json', json.dumps(package, indent=2) + '\n')
-    for file in (ASSETS / 'client').glob('*.cjs'):
+    for file in (SRC / 'client').glob('*.cjs'):
         write_bytes(root / file.name, file.read_bytes().replace(b'\r\n', b'\n'), 0o644)
     write(root / '.gitignore', '.env\nnode_modules/\nlogs/\nstate/\ntm-shared/\ntokscale-cfg/\n')
     environment_path = str(node.parent) + ':/usr/local/bin:/usr/bin:/bin'

@@ -56,8 +56,9 @@ def _populate_vendor(dst_root: Path) -> None:
     if vendor_src.is_dir():
         shutil.copytree(vendor_src, dst_root / 'vendor')
         return
-    bundle = APP_ROOT.parent / 'upstream.tar.xz'
-    versions = json.loads((APP_ROOT.parent / 'versions.json').read_text(encoding='utf-8'))
+    candidates = [APP_ROOT.parent / 'upstream.tar.xz', APP_ROOT.parent.parent / 'assets/upstream.tar.xz']
+    bundle = next((p for p in candidates if p.is_file()), candidates[0])
+    versions = json.loads((bundle.parent / 'versions.json').read_text(encoding='utf-8'))
     auto_update.unpack_upstream_bundle(bundle, versions, dst_root)
 
 
@@ -424,6 +425,94 @@ class AutoUpdateTests(unittest.TestCase):
             self.assertEqual(rc_bad, 1)
             self.assertEqual(live_backfill.read_bytes(), expected_bytes)
             self.assertEqual(auto_update.read_state(live_root)['lastFailedSha'], sha2)
+
+    def test_root_subpath_and_src_layout_support(self):
+        # validate_subpath accepts root ('', '.', '/') and nested subpaths while rejecting traversal/flags
+        self.assertEqual(auto_update.validate_subpath(''), '')
+        self.assertEqual(auto_update.validate_subpath('.'), '')
+        self.assertEqual(auto_update.validate_subpath('/'), '')
+        self.assertEqual(auto_update.validate_subpath('Tools/LLM/token-usage/'), 'Tools/LLM/token-usage')
+        for bad in ('../escape', 'Tools/../bad', '-leading', 'Tools/./bad'):
+            with self.assertRaises(ValueError):
+                auto_update.validate_subpath(bad)
+
+        # check_remote_commit with root subpath omits `path=` so standalone repos watch both src/ and assets/
+        seen_urls = []
+        class _FakeResp:
+            headers = {'ETag': '"root-etag-1"'}
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, _n=-1):
+                return json.dumps([{'sha': '8888888888888888888888888888888888888888'}]).encode('utf-8')
+        def fake_urlopen(req, timeout=15):
+            seen_urls.append(req.full_url)
+            return _FakeResp()
+        with patch.object(auto_update, 'urlopen', side_effect=fake_urlopen):
+            res = auto_update.check_remote_commit('wty-yy/kata-token-usage', 'main', '')
+        self.assertEqual(res['status'], 200)
+        self.assertEqual(res['sha'], '8888888888888888888888888888888888888888')
+        self.assertEqual(seen_urls[0], 'https://api.github.com/repos/wty-yy/kata-token-usage/commits?sha=main&per_page=1')
+
+        # Tarball extraction + end-to-end local update work for both root src/{app,client} and legacy nested assets/{app,client}
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            live_root, legacy_src, _ = _make_live_and_source(base)
+
+            # Build a standalone repo tree using src/{app,client} + assets/versions.json
+            src_repo = base / 'standalone_repo'
+            shutil.copytree(legacy_src / 'assets/app', src_repo / 'src/app')
+            shutil.copytree(legacy_src / 'assets/client', src_repo / 'src/client')
+            (src_repo / 'assets').mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(legacy_src / 'assets/versions.json', src_repo / 'assets/versions.json')
+            updated_run = b"'use strict';\nmodule.exports = { version: 42 };\n"
+            (src_repo / 'src/client/run.cjs').write_bytes(updated_run)
+
+            # 1) Tarball extraction for root subpath '' with src/{app,client} + assets/
+            tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tar_buf, mode='w:gz') as tf:
+                for p in sorted(src_repo.rglob('*')):
+                    if p.is_file():
+                        tf.add(p, arcname='kata-token-usage-main/' + p.relative_to(src_repo).as_posix())
+            tar_bytes = tar_buf.getvalue()
+            class _FakeTarResp:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self, _n=-1): return tar_bytes
+            with patch.object(auto_update, 'urlopen', return_value=_FakeTarResp()):
+                extracted_root = auto_update.fetch_assets_tarball('wty-yy/kata-token-usage', '', '8888888888888888888888888888888888888888', base / 'tar_root')
+            root_layout = auto_update.resolve_source_layout(extracted_root)
+            self.assertEqual(root_layout['layout'], 'src')
+            self.assertEqual((root_layout['client_dir'] / 'run.cjs').read_bytes(), updated_run)
+
+            # 2) Tarball extraction for legacy nested subpath 'Tools/LLM/token-usage' with assets/{app,client}
+            legacy_tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=legacy_tar_buf, mode='w:gz') as tf:
+                for p in sorted((legacy_src / 'assets').rglob('*')):
+                    if p.is_file():
+                        tf.add(p, arcname='skills-master/Tools/LLM/token-usage/' + p.relative_to(legacy_src).as_posix())
+            legacy_tar_bytes = legacy_tar_buf.getvalue()
+            class _FakeLegacyTarResp:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self, _n=-1): return legacy_tar_bytes
+            with patch.object(auto_update, 'urlopen', return_value=_FakeLegacyTarResp()):
+                extracted_legacy = auto_update.fetch_assets_tarball('wty-yy/skills', 'Tools/LLM/token-usage', '9999999999999999999999999999999999999999', base / 'tar_legacy')
+            legacy_layout = auto_update.resolve_source_layout(extracted_legacy)
+            self.assertEqual(legacy_layout['layout'], 'assets')
+
+            # 3) End-to-end client-only apply from standalone src/{app,client} layout without Hub restart
+            sha_src = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+            with patch.object(auto_update, 'restart_service') as mock_restart:
+                rc = auto_update.main([
+                    '--source-dir', str(src_repo),
+                    '--commit', sha_src,
+                    '--root', str(live_root),
+                    '--skip-systemd',
+                ])
+            self.assertEqual(rc, 0)
+            mock_restart.assert_not_called()
+            self.assertEqual((live_root / 'client-release/run.cjs').read_bytes(), updated_run)
+            self.assertEqual(auto_update.read_state(live_root)['lastAppliedSha'], sha_src)
 
 
 if __name__ == '__main__':

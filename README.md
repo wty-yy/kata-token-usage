@@ -86,8 +86,8 @@ Both server and collector are configured via environment variables plus generate
 
 - `SKILL.md` & `references/`: AI Skill guide and server, collector, and Cloudflare deployment references.
 - `scripts/`: `manage.py` (server/client/Node.js/account-alias/group management) and `pack_upstream.py` (verified upstream bundle builder).
-- `assets/app/`: Server backend (`src/`), build-free bilingual frontend (`public/`), ops scripts and Worker (`deploy/`), and tests (`tests/`).
-- `assets/client/`: Single-process headless collector (`run.cjs`, `agy-accounts.cjs`, `quota-windows.cjs`, `updater.cjs`) and unit tests.
+- `src/app/`: Server backend (`src/`), build-free bilingual frontend (`public/`), ops scripts and Worker (`deploy/`), and tests (`tests/`).
+- `src/client/`: Single-process headless collector (`run.cjs`, `agy-accounts.cjs`, `quota-windows.cjs`, `updater.cjs`) and unit tests.
 - `assets/versions.json` & `assets/upstream.tar.xz`: Pinned versions and SHA-256-verified upstream Hub bundle.
 
 ---
