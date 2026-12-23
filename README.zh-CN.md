@@ -2,9 +2,15 @@
   <h1>Kata Token Usage</h1>
   <p><strong>多用户多设备 AI Token 用量聚合中心、公开仪表盘、配额重置窗口追踪与无界面采集器</strong></p>
   <p><a href="README.md">🌎 English</a>&nbsp;&nbsp;·&nbsp;&nbsp;<strong>🇨🇳 中文</strong></p>
+  <p>
+    <a href="https://github.com/wty-yy/kata-portal"><img src="https://img.shields.io/badge/Kata_AI_Tool_Stack-kata--portal-2563EB?style=flat-square&logo=stackblitz&logoColor=white" alt="Kata AI Tool Stack"></a>
+    <img src="https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-334155?style=flat-square&logo=linux&logoColor=white" alt="支持系统：Linux | macOS | Windows">
+    <img src="https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 22+">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16A34A?style=flat-square" alt="MIT 许可证"></a>
+  </p>
 </div>
 
-该仓库属于 **Kata AI Tool Stack**（统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)），同时作为独立项目与可复用 AI Skill（见 [SKILL.md](SKILL.md)）提供服务，包含零 npm 运行时依赖的 Node.js 22+ 服务端聚合中心、中英双语公开仪表盘、低开销无界面采集器与可选 Cloudflare Worker KV 边缘发布方案。
+该仓库属于 **Kata AI Tool Stack**，同时作为独立项目与可复用 AI Skill（见 [SKILL.md](SKILL.md)）提供服务，包含零 npm 运行时依赖的 Node.js 22+ 服务端聚合中心、中英双语公开仪表盘、低开销无界面采集器与可选 Cloudflare Worker KV 边缘发布方案。
 
 ## 界面预览
 

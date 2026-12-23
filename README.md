@@ -2,9 +2,15 @@
   <h1>Kata Token Usage</h1>
   <p><strong>Multi-user, multi-device AI token usage hub, public dashboard, quota window tracker, and headless collector</strong></p>
   <p><strong>🌎 English</strong>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README.zh-CN.md">🇨🇳 中文</a></p>
+  <p>
+    <a href="https://github.com/wty-yy/kata-portal"><img src="https://img.shields.io/badge/Kata_AI_Tool_Stack-kata--portal-2563EB?style=flat-square&logo=stackblitz&logoColor=white" alt="Kata AI Tool Stack"></a>
+    <img src="https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-334155?style=flat-square&logo=linux&logoColor=white" alt="OS: Linux | macOS | Windows">
+    <img src="https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js 22+">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16A34A?style=flat-square" alt="License: MIT"></a>
+  </p>
 </div>
 
-Part of the **Kata AI Tool Stack** (unified portal: [kata-portal](https://github.com/wty-yy/kata-portal)), this repository works both as a standalone project and as a reusable AI Skill (see [SKILL.md](SKILL.md)), shipping a zero-npm-dependency Node.js 22+ multi-user aggregation hub, bilingual public dashboard, low-overhead headless collector, and optional Cloudflare Worker KV edge publisher.
+Part of the **Kata AI Tool Stack**, this repository works both as a standalone project and as a reusable AI Skill (see [SKILL.md](SKILL.md)), shipping a zero-npm-dependency Node.js 22+ multi-user aggregation hub, bilingual public dashboard, low-overhead headless collector, and optional Cloudflare Worker KV edge publisher.
 
 ## Preview
 
