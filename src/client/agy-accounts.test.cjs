@@ -1,7 +1,9 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
@@ -1138,4 +1140,403 @@ test('preserves planUpdatedAt on Codex and AGY accounts, accepts { plan, planUpd
  });
  assert.ok(tsOnly.agyAccounts);
  assert.equal(tsOnly.agyAccounts.accounts[agyKey].planUpdatedAt, '2026-12-14T12:00:00.000Z');
+});
+
+test('readDesktopHubDescriptors, callDesktopHubRpc, and probeDesktopHubIdentity filter dead/invalid hubs and query live loopback GetUserStatus', async (t) => {
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hub-rpc-')));
+ const daemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
+ fs.mkdirSync(daemonDir, { recursive: true });
+ t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+ const token1 = '11111111-2222-4333-8444-555555555555';
+ const token2 = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+ let srv2Mode = 'ok';
+ let seenReq = null;
+
+ const srv1 = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+   if (req.headers['x-codeium-csrf-token'] !== token1) {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ message: 'missing csrf token' }));
+    return;
+   }
+   res.writeHead(200, { 'content-type': 'application/json' });
+   res.end(JSON.stringify({
+    userStatus: {
+     email: 'older.hub@example.com',
+     userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' }
+    }
+   }));
+  });
+ });
+ const srv2 = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+   seenReq = {
+    method: req.method,
+    url: req.url,
+    csrf: req.headers['x-codeium-csrf-token'],
+    proto: req.headers['connect-protocol-version'],
+    ct: req.headers['content-type'],
+    body: JSON.parse(Buffer.concat(chunks).toString('utf8'))
+   };
+   if (srv2Mode === 'unauth') {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ message: 'invalid csrf token' }));
+    return;
+   }
+   if (srv2Mode === 'hang') return;
+   res.writeHead(200, { 'content-type': 'application/json' });
+   res.end(JSON.stringify({
+    userStatus: {
+     email: 'Active.Hub@GoogleMail.COM',
+     userTier: { id: 'g1-ultra-lite-tier', name: 'Google AI Ultra' },
+     planStatus: { planInfo: { planDisplayName: 'Google AI Ultra (5x)' } }
+    }
+   }));
+  });
+ });
+ await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
+ await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+ t.after(() => { srv1.close(); srv2.close(); });
+ const port1 = srv1.address().port;
+ const port2 = srv2.address().port;
+
+ const deadChild = childProcess.spawnSync(process.execPath, ['-e', '']);
+ const deadPid = deadChild.pid > 0 ? deadChild.pid : 999999;
+
+ const hub1Path = path.join(daemonDir, `hub_${port1}.json`);
+ const hub2Path = path.join(daemonDir, `hub_${port2}.json`);
+ const deadPath = path.join(daemonDir, 'hub_55551.json');
+ fs.writeFileSync(hub1Path, JSON.stringify({ pid: process.pid, httpPort: port1, httpsPort: 0, lsVersion: '2.41.0', csrfToken: token1 }));
+ fs.writeFileSync(hub2Path, JSON.stringify({ pid: process.pid, httpPort: port2, httpsPort: 0, lsVersion: '2.42.0', csrfToken: token2 }));
+ fs.writeFileSync(deadPath, JSON.stringify({ pid: deadPid, httpPort: 55551, httpsPort: 0, lsVersion: '2.38.0', csrfToken: token1 }));
+ fs.writeFileSync(path.join(daemonDir, 'hub_55552.json'), JSON.stringify({ pid: process.pid, httpPort: 55553, csrfToken: token1 }));
+ fs.writeFileSync(path.join(daemonDir, 'hub_55554.json'), JSON.stringify({ pid: process.pid, httpPort: 55554, csrfToken: 'short-token' }));
+ fs.writeFileSync(path.join(daemonDir, 'hub_55555.json'), JSON.stringify({ pid: process.pid, httpPort: 55555, csrfToken: token1, pad: 'x'.repeat(4200) }));
+ fs.writeFileSync(path.join(daemonDir, 'other.json'), JSON.stringify({ pid: process.pid, httpPort: 55556, csrfToken: token1 }));
+ fs.symlinkSync(hub1Path, path.join(daemonDir, 'hub_55557.json'));
+
+ const tOld = Math.floor(Date.now() / 1000) - 600;
+ const tNew = Math.floor(Date.now() / 1000) - 60;
+ fs.utimesSync(hub1Path, tOld, tOld);
+ fs.utimesSync(hub2Path, tNew, tNew);
+ fs.utimesSync(deadPath, tNew + 10, tNew + 10);
+
+ const liveDescs = agy.readDesktopHubDescriptors({ homeDir: home, platform: 'linux' });
+ assert.deepEqual(liveDescs.map((d) => d.httpPort), [port2, port1], 'dead PID, mismatched port, bad token, >4KB, and symlink must be filtered and live hubs sorted newest first');
+
+ const winDescs = agy.readDesktopHubDescriptors({ homeDir: home, platform: 'win32' });
+ assert.deepEqual(winDescs.map((d) => d.httpPort), [55551, port2, port1], 'win32 skips POSIX kill check');
+
+ const noCheckDescs = agy.readDesktopHubDescriptors({ homeDir: home, platform: 'linux', checkPid: false });
+ assert.deepEqual(noCheckDescs.map((d) => d.httpPort), [55551, port2, port1], 'checkPid: false skips kill check');
+
+ const epermDescs = agy.readDesktopHubDescriptors({
+  homeDir: home,
+  platform: 'linux',
+  killFn: (pid) => {
+   if (pid === deadPid) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+  }
+ });
+ assert.deepEqual(epermDescs.map((d) => d.httpPort), [55551, port2, port1], 'EPERM must be treated as alive');
+
+ const identity = await agy.probeDesktopHubIdentity({ homeDir: home, platform: 'linux', timeoutMs: 1000 });
+ assert.ok(identity);
+ assert.equal(identity.email, 'active.hub@gmail.com');
+ assert.equal(identity.tierId, 'g1-ultra-lite-tier');
+ assert.equal(identity.planName, 'Google AI Ultra');
+ assert.equal(identity.planInfo.planDisplayName, 'Google AI Ultra (5x)');
+ assert.equal(identity.descriptor.httpPort, port2);
+ assert.equal(seenReq.method, 'POST');
+ assert.equal(seenReq.url, '/exa.language_server_pb.LanguageServerService/GetUserStatus');
+ assert.equal(seenReq.csrf, token2);
+ assert.equal(seenReq.proto, '1');
+ assert.equal(seenReq.ct, 'application/json');
+ assert.equal(seenReq.body.metadata.ideName, 'antigravity');
+
+ srv2Mode = 'unauth';
+ await assert.rejects(
+  () => agy.callDesktopHubRpc(liveDescs[0], 'GetUserStatus', {}, { timeoutMs: 500 }),
+  (err) => err.status === 'unauthorized' && err.httpStatus === 401
+ );
+ const fallbackIdentity = await agy.probeDesktopHubIdentity({ homeDir: home, platform: 'linux', timeoutMs: 1000 });
+ assert.equal(fallbackIdentity.email, 'older.hub@example.com');
+ assert.equal(fallbackIdentity.descriptor.httpPort, port1);
+
+ srv2Mode = 'hang';
+ await assert.rejects(
+  () => agy.callDesktopHubRpc(liveDescs[0], 'GetUserStatus', {}, { timeoutMs: 50 }),
+  /timed out/
+ );
+});
+
+test('sampleAuthSources prevents stale app_storage.json and UI-layout mtime bumps from reverting live daemon-hub/rpc accounts while allowing genuine newer switches', (t) => {
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-stale-revert-')));
+ const stateDir = path.join(home, 'agent-state');
+ t.after(() => {
+  agy.resetMemoryCaches(stateDir);
+  fs.rmSync(home, { recursive: true, force: true });
+ });
+
+ const staleEmail = 'frozen.onboarding@example.com';
+ const liveEmail = 'switched.live@example.org';
+ const genuineNewEmail = 'genuine.third@example.net';
+ const staleKey = agy.accountKeyForEmail(staleEmail);
+ const liveKey = agy.accountKeyForEmail(liveEmail);
+ const newKey = agy.accountKeyForEmail(genuineNewEmail);
+
+ const appStorage = path.join(home, '.config', 'Antigravity', 'app_storage.json');
+ const cacheDir = path.join(home, '.config', 'tokscale', 'antigravity-cache', 'sessions');
+ fs.mkdirSync(path.dirname(appStorage), { recursive: true });
+ fs.mkdirSync(cacheDir, { recursive: true });
+
+ const tStale = Date.UTC(2026, 11, 19, 8, 0, 0);
+ const tHub = Date.UTC(2026, 11, 25, 10, 0, 0);
+ const tLayout = Date.UTC(2026, 11, 25, 10, 15, 0);
+ const tGenuine = Date.UTC(2026, 11, 25, 11, 0, 0);
+
+ fs.writeFileSync(appStorage, JSON.stringify({
+  'agy.onboarding.lastLoginUsername': staleEmail,
+  'agy.windowBounds': { width: 1200, height: 800 }
+ }));
+ fs.utimesSync(appStorage, tStale / 1000, tStale / 1000);
+
+ // 1) Live daemon-hub observation happens first; stale app_storage.json (mtime <= rpcObservedAtMs) must NOT revert it.
+ agy.recordObservedIdeAccount({ email: liveEmail, stateDir, env: {}, source: 'daemon-hub', nowMs: tHub, persist: true });
+ const tlAfterStale = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: tHub + 5000 });
+ assert.equal(tlAfterStale.events.length, 1, 'stale app_storage.json must not append a revert event');
+ assert.equal(tlAfterStale.events[0].accountKey, liveKey);
+ assert.equal(tlAfterStale.events[0].source, 'daemon-hub');
+
+ // 2) Antigravity rewrites app_storage.json for UI pane layout (mtime > rpcObservedAtMs) with frozen lastLoginUsername.
+ const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
+ const pinned = new Date(tHub - 10_000);
+ fs.utimesSync(timelineFile, pinned, pinned);
+ const mtimeBeforeLayout = fs.statSync(timelineFile).mtimeMs;
+
+ fs.writeFileSync(appStorage, JSON.stringify({
+  'agy.onboarding.lastLoginUsername': staleEmail,
+  'agy.windowBounds': { width: 1600, height: 960 },
+  'agy.sidebarWidth': 320
+ }));
+ fs.utimesSync(appStorage, tLayout / 1000, tLayout / 1000);
+
+ const tlAfterLayoutWarm = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: tLayout + 5000 });
+ assert.equal(tlAfterLayoutWarm.events.length, 1, 'UI-layout rewrite with frozen email must not revert live daemon-hub account');
+ assert.equal(tlAfterLayoutWarm.events[0].accountKey, liveKey);
+ assert.equal(fs.statSync(timelineFile).mtimeMs, mtimeBeforeLayout, 'UI-layout rewrite with unchanged frozen email must not churn timeline on disk');
+
+ // Cold reload after restart must also not revert.
+ agy.resetMemoryCaches(stateDir);
+ const tlAfterLayoutCold = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: tLayout + 10_000 });
+ assert.equal(tlAfterLayoutCold.events.length, 1);
+ assert.equal(tlAfterLayoutCold.events[0].accountKey, liveKey);
+
+ // Usage occurring after UI-layout rewrite must still attribute to liveKey, never staleKey.
+ fs.writeFileSync(path.join(cacheDir, '78787878-7878-4787-8787-787878787878-hub.jsonl'), [
+  JSON.stringify({ responseId: 'live-gen-1', modelId: 'gemini-4-neon', input: 5000, output: 1000, cacheRead: 0, cacheWrite: 0, timestamp: new Date(tLayout + 60_000).toISOString() })
+ ].join('\n'));
+ const payloadBeforeSwitch = agy.buildAgyAccountsPayload({ history: { daily: [] } }, {
+  homeDir: home, stateDir, env: {}, platform: 'linux', timeZone: 'Asia/Shanghai', nowMs: tLayout + 90_000
+ });
+ const dec25 = payloadBeforeSwitch.daily.find((d) => d.date === '2026-12-25');
+ assert.equal(dec25.accounts[liveKey].tokens, 6000);
+ assert.equal(Object.hasOwn(dec25.accounts, staleKey), false);
+
+ // 3) Genuine switch: app_storage.json changes email to a NEW account strictly newer than rpcObservedAtMs.
+ fs.writeFileSync(appStorage, JSON.stringify({
+  'agy.onboarding.lastLoginUsername': genuineNewEmail,
+  'agy.windowBounds': { width: 1600, height: 960 }
+ }));
+ fs.utimesSync(appStorage, tGenuine / 1000, tGenuine / 1000);
+ const tlAfterGenuine = agy.sampleAuthSources({ homeDir: home, stateDir, env: {}, platform: 'linux', nowMs: tGenuine + 5000 });
+ assert.equal(tlAfterGenuine.events.length, 2, 'genuine static account switch strictly newer than rpcObservedAtMs must append');
+ assert.equal(tlAfterGenuine.events[1].accountKey, newKey);
+ assert.equal(tlAfterGenuine.events[1].source, 'app_storage.json');
+
+ // 4) Dual static sources (upgraded 1.x->2.x machine with app_storage.json + state.vscdb):
+ //    initial sampleAuthSources() tracks app_storage.json and breaks before state.vscdb;
+ //    daemon-hub switches to liveEmail; unrelated state.vscdb mtime bump strictly newer than
+ //    rpcObservedAtMs with stale email must record baseline without reverting live daemon-hub account.
+ const dualHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dual-static-')));
+ const dualState = path.join(dualHome, 'agent-state');
+ t.after(() => {
+  agy.resetMemoryCaches(dualState);
+  fs.rmSync(dualHome, { recursive: true, force: true });
+ });
+ const dualAppStorage = path.join(dualHome, '.config', 'Antigravity', 'app_storage.json');
+ const dualStateDb = path.join(dualHome, '.config', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
+ fs.mkdirSync(path.dirname(dualAppStorage), { recursive: true });
+ createIdeStateDb(dualStateDb, staleEmail);
+ fs.utimesSync(dualStateDb, (tStale - 3600_000) / 1000, (tStale - 3600_000) / 1000);
+ fs.writeFileSync(dualAppStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': staleEmail }));
+ fs.utimesSync(dualAppStorage, tStale / 1000, tStale / 1000);
+
+ const dualTl0 = agy.sampleAuthSources({ homeDir: dualHome, stateDir: dualState, env: {}, platform: 'linux', nowMs: tStale + 5000 });
+ assert.equal(dualTl0.events.length, 1);
+ assert.equal(Object.hasOwn(dualTl0.sources, fs.realpathSync(dualStateDb)), false, 'state.vscdb starts unsampled');
+
+ agy.recordObservedIdeAccount({ email: liveEmail, stateDir: dualState, env: {}, source: 'daemon-hub', nowMs: tHub, persist: true });
+ // Unrelated write/WAL flush bumps state.vscdb mtime strictly past rpcObservedAtMs while email remains staleEmail.
+ createIdeStateDb(dualStateDb, staleEmail);
+ fs.utimesSync(dualStateDb, tLayout / 1000, tLayout / 1000);
+ const dualTl1 = agy.sampleAuthSources({ homeDir: dualHome, stateDir: dualState, env: {}, platform: 'linux', nowMs: tLayout + 5000 });
+ assert.equal(dualTl1.events.length, 2, 'unsampled state.vscdb mtime bump must NOT revert live daemon-hub account');
+ assert.equal(dualTl1.events.at(-1).accountKey, liveKey);
+ assert.equal(dualTl1.events.at(-1).source, 'daemon-hub');
+ assert.equal(dualTl1.sources[fs.realpathSync(dualStateDb)].accountKey, staleKey, 'state.vscdb baseline must be recorded');
+
+ // Subsequent genuine switch in state.vscdb (email actually changes from baseline staleEmail -> genuineNewEmail) works.
+ createIdeStateDb(dualStateDb, genuineNewEmail);
+ fs.utimesSync(dualStateDb, tGenuine / 1000, tGenuine / 1000);
+ const dualTl2 = agy.sampleAuthSources({ homeDir: dualHome, stateDir: dualState, env: {}, platform: 'linux', nowMs: tGenuine + 5000 });
+ assert.equal(dualTl2.events.length, 3);
+ assert.equal(dualTl2.events.at(-1).accountKey, newKey);
+ assert.equal(dualTl2.events.at(-1).source, 'state.vscdb');
+
+ // 5) Fresh stateDir where daemon-hub records liveEmail BEFORE sampleAuthSources ever sees app_storage.json,
+ //    and a UI-layout bump pushes app_storage.json mtime strictly past rpcObservedAtMs with frozen staleEmail.
+ const freshHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fresh-rpc-first-')));
+ const freshState = path.join(freshHome, 'agent-state');
+ t.after(() => {
+  agy.resetMemoryCaches(freshState);
+  fs.rmSync(freshHome, { recursive: true, force: true });
+ });
+ const freshAppStorage = path.join(freshHome, '.config', 'Antigravity', 'app_storage.json');
+ fs.mkdirSync(path.dirname(freshAppStorage), { recursive: true });
+ agy.recordObservedIdeAccount({ email: liveEmail, stateDir: freshState, env: {}, source: 'daemon-hub', nowMs: tHub, persist: true });
+ fs.writeFileSync(freshAppStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': staleEmail, 'agy.pane': 3 }));
+ fs.utimesSync(freshAppStorage, tLayout / 1000, tLayout / 1000);
+ const freshTl = agy.sampleAuthSources({ homeDir: freshHome, stateDir: freshState, env: {}, platform: 'linux', nowMs: tLayout + 5000 });
+ assert.equal(freshTl.events.length, 1, 'unsampled app_storage.json UI-layout bump after daemon-hub must NOT revert');
+ assert.equal(freshTl.events[0].accountKey, liveKey);
+ assert.equal(freshTl.events[0].source, 'daemon-hub');
+});
+
+test('startAuthWatcher detects live Desktop Hub account switches on ticks with single-flight guard and disableDesktopHubProbe support', async (t) => {
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-watcher-hub-')));
+ const stateDir = path.join(home, 'agent-state');
+ const daemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
+ const appStorage = path.join(home, '.config', 'Antigravity', 'app_storage.json');
+ fs.mkdirSync(daemonDir, { recursive: true });
+ fs.mkdirSync(path.dirname(appStorage), { recursive: true });
+ t.after(() => {
+  agy.resetMemoryCaches(stateDir);
+  fs.rmSync(home, { recursive: true, force: true });
+ });
+
+ const frozenEmail = 'frozen.old@example.com';
+ const firstHubEmail = 'first.hub@example.com';
+ const secondHubEmail = 'second.hub@example.org';
+ const firstKey = agy.accountKeyForEmail(firstHubEmail);
+ const secondKey = agy.accountKeyForEmail(secondHubEmail);
+ const token = 'fedcba98-7654-4321-89ab-cdef01234567';
+
+ const tOldSec = Math.floor(Date.now() / 1000) - 86400;
+ fs.writeFileSync(appStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': frozenEmail }));
+ fs.utimesSync(appStorage, tOldSec, tOldSec);
+
+ let currentHubEmail = firstHubEmail;
+ const srv = http.createServer((req, res) => {
+  req.resume();
+  req.on('end', () => {
+   res.writeHead(200, { 'content-type': 'application/json' });
+   res.end(JSON.stringify({ userStatus: { email: currentHubEmail, userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' } } }));
+  });
+ });
+ await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+ t.after(() => srv.close());
+ const port = srv.address().port;
+ fs.writeFileSync(path.join(daemonDir, `hub_${port}.json`), JSON.stringify({
+  pid: process.pid,
+  httpPort: port,
+  httpsPort: 0,
+  lsVersion: '2.42.0',
+  csrfToken: token
+ }));
+
+ const waitFor = async (predicate, timeoutMs = 1500) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+   if (predicate()) return true;
+   await new Promise((r) => setTimeout(r, 15));
+  }
+  return false;
+ };
+
+ const timelineFile = path.join(stateDir, 'agy-auth-timeline.json');
+ const readTl = () => (fs.existsSync(timelineFile) ? JSON.parse(fs.readFileSync(timelineFile, 'utf8')) : null);
+
+ const watcher = agy.startAuthWatcher({
+  homeDir: home,
+  stateDir,
+  env: {},
+  platform: 'linux',
+  intervalMs: 30,
+  hubProbeTimeoutMs: 500
+ });
+ t.after(() => watcher.stop());
+
+ assert.equal(await waitFor(() => readTl()?.sources?.['rpc:antigravity']?.accountKey === firstKey), true, 'watcher must detect initial live hub account');
+ assert.equal(readTl().events.at(-1).accountKey, firstKey);
+ assert.equal(readTl().events.at(-1).source, 'daemon-hub');
+
+ // Switch desktop account in hub while bumping app_storage.json UI layout with frozen email.
+ currentHubEmail = secondHubEmail;
+ fs.writeFileSync(appStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': frozenEmail, 'agy.pane': 2 }));
+
+ assert.equal(await waitFor(() => readTl()?.sources?.['rpc:antigravity']?.accountKey === secondKey), true, 'watcher tick must detect hub account switch');
+ const tlSwitched = readTl();
+ assert.equal(tlSwitched.events.at(-1).accountKey, secondKey);
+ assert.equal(tlSwitched.events.at(-1).source, 'daemon-hub');
+ watcher.stop();
+
+ // Single-flight guard: slow hub probe must never overlap across fast ticks.
+ const sfStateDir = path.join(home, 'sf-state');
+ t.after(() => agy.resetMemoryCaches(sfStateDir));
+ let activeProbes = 0;
+ let maxConcurrentProbes = 0;
+ let totalProbes = 0;
+ const sfWatcher = agy.startAuthWatcher({
+  homeDir: home,
+  stateDir: sfStateDir,
+  env: {},
+  platform: 'linux',
+  intervalMs: 15,
+  probeDesktopHubIdentity: async () => {
+   activeProbes += 1;
+   totalProbes += 1;
+   if (activeProbes > maxConcurrentProbes) maxConcurrentProbes = activeProbes;
+   await new Promise((r) => setTimeout(r, 60));
+   activeProbes -= 1;
+   return { email: firstHubEmail };
+  }
+ });
+ t.after(() => sfWatcher.stop());
+ await new Promise((r) => setTimeout(r, 140));
+ sfWatcher.stop();
+ assert.equal(maxConcurrentProbes, 1, 'hub probe must enforce single-flight non-overlapping guard');
+ assert.ok(totalProbes >= 2, `expected multiple sequential probes, got ${totalProbes}`);
+
+ // disableDesktopHubProbe: true skips hub probing entirely.
+ const disStateDir = path.join(home, 'dis-state');
+ t.after(() => agy.resetMemoryCaches(disStateDir));
+ let disabledCalls = 0;
+ const disWatcher = agy.startAuthWatcher({
+  homeDir: home,
+  stateDir: disStateDir,
+  env: {},
+  platform: 'linux',
+  intervalMs: 20,
+  disableDesktopHubProbe: true,
+  probeDesktopHubIdentity: async () => { disabledCalls += 1; return { email: firstHubEmail }; }
+ });
+ t.after(() => disWatcher.stop());
+ await new Promise((r) => setTimeout(r, 60));
+ disWatcher.stop();
+ assert.equal(disabledCalls, 0);
 });

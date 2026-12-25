@@ -3123,6 +3123,251 @@ function createPosixUidSpawn(uid, spawnFn = childProcess.spawn) {
   };
 }
 
+const DESKTOP_HUB_PROBE_METADATA = Object.freeze({
+  ideName: 'antigravity',
+  extensionName: 'antigravity',
+  ideVersion: 'unknown',
+  locale: 'en'
+});
+
+function firstTrimmedString(...values) {
+  for (let i = 0; i < values.length; i += 1) {
+    const text = typeof values[i] === 'string' ? values[i].trim() : '';
+    if (text) return text;
+  }
+  return '';
+}
+
+function clampUnitFraction(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? clamp(n, 0, 1) : null;
+}
+
+function parseHubResetTime(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'object') {
+    const secs = Number(value.seconds);
+    if (Number.isFinite(secs) && secs > 0) {
+      const nanos = Number(value.nanos) || 0;
+      const d = new Date(secs * 1000 + Math.floor(nanos / 1e6));
+      return Number.isNaN(d.getTime()) ? null : d.toISOString();
+    }
+    return null;
+  }
+  const d = typeof value === 'number'
+    ? new Date(value > 20_000_000_000 ? value : value * 1000)
+    : new Date(String(value));
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+function hubQuotaRemainingFraction(bucket) {
+  if (bucket?.disabled === true) return null;
+  const direct = clampUnitFraction(bucket?.remainingFraction);
+  if (direct !== null) return direct;
+  const nested = clampUnitFraction(bucket?.remaining?.remainingFraction);
+  if (nested !== null) return nested;
+  if (bucket?.remaining?.case === 'remainingFraction') {
+    return clampUnitFraction(bucket.remaining.value);
+  }
+  return null;
+}
+
+function hubQuotaGroupName(displayName) {
+  const name = typeof displayName === 'string' ? displayName.trim().replace(/\s+/g, ' ') : '';
+  const lower = name.toLowerCase();
+  if (/^gemini(?:\s+models)?$/.test(lower)) return 'Gemini';
+  if (/^claude\s*(?:and|&|\/)\s*gpt(?:\s+models)?$/.test(lower)) return 'Claude/GPT';
+  if (lower.includes('argon')) return 'Gemini 4 Argon';
+  return name || 'Quota';
+}
+
+function hubQuotaBucketKind(bucket) {
+  const sessionAliases = ['session', '5h', '5-hour', 'five hour', 'five-hour'];
+  const weeklyAliases = ['weekly', '7d', '7-day', 'seven day', 'seven-day'];
+  const candidates = [];
+  for (const value of [bucket?.window, bucket?.bucketId, bucket?.displayName]) {
+    const normalized = String(value || '').trim().toLowerCase().replace(/_/g, '-');
+    if (!normalized) continue;
+    candidates.push(normalized);
+    if (normalized.endsWith(' limit')) candidates.push(normalized.slice(0, -6).trim());
+  }
+  for (let i = 0; i < candidates.length; i += 1) {
+    const c = candidates[i];
+    if (weeklyAliases.some((a) => c === a || c.endsWith(`-${a}`))) return 'weekly';
+    if (sessionAliases.some((a) => c === a || c.endsWith(`-${a}`))) return 'session';
+  }
+  return null;
+}
+
+function parseQuotaSummaryWindowsFallback(payload) {
+  const summary = payload?.response || payload?.summary || payload;
+  const groups = Array.isArray(summary?.groups) ? summary.groups : [];
+  const windows = [];
+  for (let i = 0; i < groups.length; i += 1) {
+    const group = groups[i];
+    const name = hubQuotaGroupName(group?.displayName);
+    const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
+    const session = [];
+    const weekly = [];
+    for (let j = 0; j < buckets.length; j += 1) {
+      const bucket = buckets[j];
+      const kind = hubQuotaBucketKind(bucket);
+      if (!kind) continue;
+      const remainingFraction = hubQuotaRemainingFraction(bucket);
+      const entry = {
+        kind,
+        name: `${name} ${kind === 'session' ? '5-hour' : 'weekly'}`,
+        remainingFraction,
+        resetTime: parseHubResetTime(bucket?.resetTime)
+      };
+      if (kind === 'session') session.push(entry);
+      else weekly.push(entry);
+    }
+    windows.push(...session, ...weekly);
+  }
+  return windows;
+}
+
+function hubPoolForModel(label, modelId) {
+  const lc = `${label || ''} ${modelId || ''}`.toLowerCase();
+  if (lc.includes('argon')) return 'Gemini 4 Argon';
+  if (lc.includes('gemini') && lc.includes('pro')) return 'Gemini Pro';
+  if (lc.includes('gemini') && lc.includes('flash')) return 'Gemini Flash';
+  if (lc.includes('gemini')) return 'Gemini';
+  return 'Claude';
+}
+
+function parseUserStatusModelPoolsFallback(userStatus) {
+  const configs = userStatus?.cascadeModelConfigData?.clientModelConfigs;
+  if (!Array.isArray(configs) || configs.length === 0) return [];
+  const pools = new Map();
+  for (let i = 0; i < configs.length; i += 1) {
+    const cfg = configs[i];
+    if (!cfg || typeof cfg !== 'object') continue;
+    const qi = cfg.quotaInfo;
+    if (!qi || typeof qi !== 'object') continue;
+    const rem = clampUnitFraction(qi.remainingFraction);
+    if (rem === null) continue;
+    const resetTime = parseHubResetTime(qi.resetTime);
+    if (!resetTime) continue;
+    const label = typeof cfg.label === 'string' ? cfg.label.trim() : '';
+    const modelId = String(
+      cfg.modelOrAlias?.model
+      || cfg.modelOrAlias?.alias
+      || cfg.modelId
+      || cfg.model
+      || ''
+    ).trim();
+    const name = hubPoolForModel(label, modelId);
+    const existing = pools.get(name);
+    if (
+      !existing
+      || rem < existing.remainingFraction
+      || (rem === existing.remainingFraction && resetTime < existing.resetTime)
+    ) {
+      pools.set(name, { name, remainingFraction: rem, resetTime });
+    }
+  }
+  const order = ['Gemini', 'Gemini Pro', 'Gemini Flash', 'Gemini 4 Argon', 'Claude'];
+  return order.flatMap((name) => (pools.has(name) ? [pools.get(name)] : []));
+}
+
+async function probeDesktopHubDirect(sources, options = {}) {
+  const agy = getAgyAccountsMod();
+  if (
+    typeof agy?.readDesktopHubDescriptors !== 'function'
+    || typeof agy?.callDesktopHubRpc !== 'function'
+  ) {
+    return null;
+  }
+  const homeDir = options.homeDir || os.homedir();
+  const platform = options.platform || process.platform;
+  const env = options.env || process.env;
+  const nowMs = options.nowMs ?? Date.now();
+  const nowSec = options.nowSec ?? Math.floor(nowMs / 1000);
+  const timeoutMs = options.rpcTimeoutMs ?? RPC_TIMEOUT_MS;
+  const descriptors = agy.readDesktopHubDescriptors({
+    homeDir,
+    platform,
+    checkPid: options.checkPid,
+    daemonDir: options.daemonDir
+  });
+  if (descriptors.length === 0) return null;
+
+  let bestFallback = null;
+  for (let i = 0; i < descriptors.length; i += 1) {
+    const desc = descriptors[i];
+    const [summarySettled, statusSettled] = await Promise.allSettled([
+      agy.callDesktopHubRpc(desc, 'RetrieveUserQuotaSummary', { forceRefresh: true }, { timeoutMs }),
+      agy.callDesktopHubRpc(desc, 'GetUserStatus', { metadata: DESKTOP_HUB_PROBE_METADATA }, { timeoutMs })
+    ]);
+    const summaryRes = summarySettled.status === 'fulfilled' ? summarySettled.value : null;
+    const statusRes = statusSettled.status === 'fulfilled' ? statusSettled.value : null;
+    if (!summaryRes && !statusRes) continue;
+
+    const userStatus = statusRes?.userStatus && typeof statusRes.userStatus === 'object' ? statusRes.userStatus : null;
+    const rawEmail = normalizeEmail(userStatus?.email || '');
+    if (rawEmail && typeof agy.recordObservedIdeAccount === 'function') {
+      try {
+        agy.recordObservedIdeAccount({
+          email: rawEmail,
+          stateDir: options.stateDir,
+          env,
+          source: 'daemon-hub',
+          nowMs,
+          persist: options.persist
+        });
+      } catch {}
+    }
+
+    const tierId = typeof userStatus?.userTier?.id === 'string' ? userStatus.userTier.id.trim() : '';
+    const planInfo = userStatus?.planStatus?.planInfo && typeof userStatus.planStatus.planInfo === 'object'
+      ? userStatus.planStatus.planInfo
+      : null;
+    const rawPlanName = firstTrimmedString(
+      userStatus?.userTier?.name,
+      planInfo?.planDisplayName,
+      planInfo?.displayName,
+      planInfo?.productName,
+      planInfo?.planName,
+      planInfo?.planShortName
+    );
+    const refinedPlan = refineAgyPlanFromTier(tierId, rawPlanName, planInfo);
+
+    let windows = [];
+    if (summaryRes) {
+      if (typeof options.probeMod?._quotaSummaryWindows === 'function') {
+        try {
+          const parsed = options.probeMod._quotaSummaryWindows(summaryRes);
+          if (Array.isArray(parsed)) windows = parsed;
+        } catch {}
+      }
+      if (!windows.some((w) => w && typeof w.remainingFraction === 'number' && Number.isFinite(w.remainingFraction))) {
+        windows = parseQuotaSummaryWindowsFallback(summaryRes);
+      }
+    }
+    const pools = parseUserStatusModelPoolsFallback(userStatus);
+    const accountEmail = rawEmail || resolveIdeFallbackEmail(sources);
+    const snap = {
+      accountEmail,
+      accountPlan: refinedPlan,
+      windows,
+      pools
+    };
+    const items = extractAgyWindowsFromSnapshot(snap, 'rpc', nowSec);
+    const accountPlan = extractAgyAccountPlan(snap, 'rpc', nowSec);
+    if (items.length > 0) {
+      return { tier: 'rpc', items, accountPlan, email: rawEmail };
+    }
+    if (!bestFallback && (accountPlan || rawEmail)) {
+      bestFallback = { tier: 'rpc', items: [], accountPlan, email: rawEmail };
+    }
+  }
+  return bestFallback;
+}
+
 async function probeAgyLiveSnapshots(sources, options = {}) {
   const env = options.env || process.env;
   const homeDir = options.homeDir || os.homedir();
@@ -3214,65 +3459,100 @@ async function probeAgyLiveSnapshots(sources, options = {}) {
     }
   }
 
-  if (
+  const agyMod = getAgyAccountsMod();
+  const canTryDesktopHub = Boolean(
+    typeof agyMod?.readDesktopHubDescriptors === 'function'
+    && typeof agyMod?.callDesktopHubRpc === 'function'
+    && options.disableDesktopHubFallback !== true
+  );
+  const hasProbeMod = Boolean(
     probeMod
     && typeof probeMod.probe === 'function'
     && (options.probeMod || hasLocalAgyArtifacts(sources, homeDir))
-  ) {
+  );
+  if (hasProbeMod || (canTryDesktopHub && (options.daemonDir || hasLocalAgyArtifacts(sources, homeDir)))) {
     taskMeta.push({ tier: 'rpc', accountKey: 'local' });
     tasks.push((async () => {
-      let capturedRpcTierId = '';
-      let capturedRpcPlanInfo = null;
-      const probeOpts = {
-        probeTimeoutMs: options.rpcTimeoutMs ?? RPC_TIMEOUT_MS,
-        homeDir,
-        env,
-        platform
-      };
-      if (typeof options.probeSpawn === 'function') {
-        probeOpts.spawn = options.probeSpawn;
-      } else if (platform !== 'win32' && typeof process.getuid === 'function') {
-        probeOpts.spawn = createPosixUidSpawn(process.getuid());
-      }
-      if (typeof probeMod.callLs === 'function') {
-        const origCallLs = probeMod.callLs;
-        probeOpts.callLs = async (callArgs) => {
-          const res = await origCallLs(callArgs);
-          if (callArgs?.method === 'GetUserStatus' && res && typeof res === 'object') {
-            const tid = String(res?.userStatus?.userTier?.id || '').trim();
-            if (tid) capturedRpcTierId = tid;
-            const pInfo = res?.userStatus?.planStatus?.planInfo;
-            if (pInfo && typeof pInfo === 'object') capturedRpcPlanInfo = pInfo;
-          }
-          return res;
-        };
-      }
-      const snap = await probeMod.probe(probeOpts);
-      if (!snap) return { tier: 'rpc', items: [], accountPlan: null };
-      const rpcEmail = normalizeEmail(snap.accountEmail || '');
-      if (rpcEmail) {
+      let probeErr = null;
+      let rpcResult = null;
+      if (hasProbeMod) {
         try {
-          const agy = getAgyAccountsMod();
-          if (typeof agy?.recordObservedIdeAccount === 'function') {
-            agy.recordObservedIdeAccount({
-              email: rpcEmail,
-              stateDir: options.stateDir,
-              env,
-              source: 'rpc',
-              nowMs: options.nowMs ?? Date.now(),
-              persist: options.persist
-            });
+          let capturedRpcTierId = '';
+          let capturedRpcPlanInfo = null;
+          const probeOpts = {
+            probeTimeoutMs: options.rpcTimeoutMs ?? RPC_TIMEOUT_MS,
+            homeDir,
+            env,
+            platform
+          };
+          if (typeof options.probeSpawn === 'function') {
+            probeOpts.spawn = options.probeSpawn;
+          } else if (platform !== 'win32' && typeof process.getuid === 'function') {
+            probeOpts.spawn = createPosixUidSpawn(process.getuid());
           }
-        } catch {}
+          if (typeof probeMod.callLs === 'function') {
+            const origCallLs = probeMod.callLs;
+            probeOpts.callLs = async (callArgs) => {
+              const res = await origCallLs(callArgs);
+              if (callArgs?.method === 'GetUserStatus' && res && typeof res === 'object') {
+                const tid = String(res?.userStatus?.userTier?.id || '').trim();
+                if (tid) capturedRpcTierId = tid;
+                const pInfo = res?.userStatus?.planStatus?.planInfo;
+                if (pInfo && typeof pInfo === 'object') capturedRpcPlanInfo = pInfo;
+              }
+              return res;
+            };
+          }
+          const snap = await probeMod.probe(probeOpts);
+          if (snap) {
+            const rpcEmail = normalizeEmail(snap.accountEmail || '');
+            if (rpcEmail) {
+              try {
+                const agy = getAgyAccountsMod();
+                if (typeof agy?.recordObservedIdeAccount === 'function') {
+                  agy.recordObservedIdeAccount({
+                    email: rpcEmail,
+                    stateDir: options.stateDir,
+                    env,
+                    source: 'rpc',
+                    nowMs: options.nowMs ?? Date.now(),
+                    persist: options.persist
+                  });
+                }
+              } catch {}
+            }
+            const accountEmail = rpcEmail || resolveIdeFallbackEmail(sources);
+            const refinedRpcPlan = refineAgyPlanFromTier(capturedRpcTierId, snap.accountPlan, capturedRpcPlanInfo);
+            const rpcSnap = { ...snap, accountEmail, accountPlan: refinedRpcPlan || snap.accountPlan };
+            rpcResult = {
+              tier: 'rpc',
+              items: extractAgyWindowsFromSnapshot(rpcSnap, 'rpc', nowSec),
+              accountPlan: extractAgyAccountPlan(rpcSnap, 'rpc', nowSec)
+            };
+          }
+        } catch (err) {
+          probeErr = err;
+        }
       }
-      const accountEmail = rpcEmail || resolveIdeFallbackEmail(sources);
-      const refinedRpcPlan = refineAgyPlanFromTier(capturedRpcTierId, snap.accountPlan, capturedRpcPlanInfo);
-      const rpcSnap = { ...snap, accountEmail, accountPlan: refinedRpcPlan || snap.accountPlan };
-      return {
-        tier: 'rpc',
-        items: extractAgyWindowsFromSnapshot(rpcSnap, 'rpc', nowSec),
-        accountPlan: extractAgyAccountPlan(rpcSnap, 'rpc', nowSec)
-      };
+      if ((!rpcResult || rpcResult.items.length === 0) && canTryDesktopHub) {
+        const hubFallback = await probeDesktopHubDirect(sources, {
+          ...options,
+          homeDir,
+          platform,
+          env,
+          nowSec,
+          probeMod
+        });
+        if (hubFallback && (hubFallback.items.length > 0 || hubFallback.accountPlan || hubFallback.email)) {
+          if (!hubFallback.accountPlan && rpcResult?.accountPlan) {
+            hubFallback.accountPlan = rpcResult.accountPlan;
+          }
+          return hubFallback;
+        }
+      }
+      if (rpcResult) return rpcResult;
+      if (probeErr) throw probeErr;
+      return { tier: 'rpc', items: [], accountPlan: null };
     })());
   }
 
@@ -3934,5 +4214,7 @@ module.exports = {
   _discoverAutoProxyUrls: discoverAutoProxyUrls,
   _createProxyAwareFetch: createProxyAwareFetch,
   _createResilientProxyFetch: createResilientProxyFetch,
-  _createPosixUidSpawn: createPosixUidSpawn
+  _createPosixUidSpawn: createPosixUidSpawn,
+  _parseQuotaSummaryWindowsFallback: parseQuotaSummaryWindowsFallback,
+  _parseUserStatusModelPoolsFallback: parseUserStatusModelPoolsFallback
 };

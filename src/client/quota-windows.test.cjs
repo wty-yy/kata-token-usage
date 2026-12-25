@@ -2148,3 +2148,255 @@ test('Codex mid-cycle quota reset: intra-file incremental resume, cache round-tr
  assert.equal(wCross.refillAtSec, t2);
  assert.deepEqual(wCross.pts, [[60, 750], [120, 0], [180, 140]]);
 });
+
+test('AGY Desktop Hub direct RPC fallback recovers from legacy missing --csrf_token (with & without _quotaSummaryWindows, plus GetUserStatus clientModelConfigs fallback), records daemon-hub identity, and suppresses warning', async (t) => {
+ const http = require('node:http');
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-desktop-hub-')));
+ const daemonDir = path.join(home, '.gemini', 'antigravity', 'daemon');
+ const appStorage = path.join(home, '.config', 'Antigravity', 'app_storage.json');
+ const ideCacheDir = path.join(home, '.config', 'tokscale', 'antigravity-cache', 'sessions');
+ fs.mkdirSync(daemonDir, { recursive: true });
+ fs.mkdirSync(path.dirname(appStorage), { recursive: true });
+ fs.mkdirSync(ideCacheDir, { recursive: true });
+ t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+ const staleEmail = 'stale.onboarding@example.com';
+ const liveEmail = 'live.desktop242@example.org';
+ const staleKey = qw.agyAccountKey(staleEmail);
+ const liveKey = qw.agyAccountKey(liveEmail);
+ const csrfToken = '12345678-9abc-4def-8012-3456789abcde';
+
+ const nowSec = Math.floor(Date.UTC(2026, 11, 25, 10, 0, 0) / 1000);
+ const reset5hIso = new Date((nowSec + 3 * 3600) * 1000).toISOString();
+ const reset7dIso = new Date((nowSec + 5 * 86400) * 1000).toISOString();
+ const tOldSec = Math.floor(Date.UTC(2026, 11, 19, 8, 0, 0) / 1000);
+
+ fs.writeFileSync(appStorage, JSON.stringify({ 'agy.onboarding.lastLoginUsername': staleEmail }));
+ fs.utimesSync(appStorage, tOldSec, tOldSec);
+ fs.writeFileSync(path.join(ideCacheDir, '91919191-9191-4919-8919-919191919191-hub.jsonl'), [
+  JSON.stringify({
+   responseId: 'hub-fallback-gen-1',
+   modelId: 'gemini-4-neon',
+   input: 8000,
+   output: 2000,
+   cacheRead: 5000,
+   cacheWrite: 0,
+   timestamp: new Date((nowSec - 60) * 1000).toISOString()
+  })
+ ].join('\n'));
+
+ let mode = 'summary-ultra5x';
+ const seenCalls = [];
+ const srv = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+   const method = String(req.url || '').split('/').pop();
+   const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+   seenCalls.push({ method, csrf: req.headers['x-codeium-csrf-token'], proto: req.headers['connect-protocol-version'], body });
+   if (req.headers['x-codeium-csrf-token'] !== csrfToken) {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ message: 'invalid csrf' }));
+    return;
+   }
+   if (method === 'RetrieveUserQuotaSummary') {
+    if (mode === 'models-only') {
+     res.writeHead(404, { 'content-type': 'application/json' });
+     res.end(JSON.stringify({ message: 'unimplemented' }));
+     return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+     response: {
+      groups: [
+       {
+        displayName: 'Gemini Models',
+        buckets: [
+         { bucketId: 'gemini-5h', displayName: 'Five Hour Limit', remainingFraction: 0.72, resetTime: reset5hIso },
+         { bucketId: 'gemini-weekly', displayName: 'Weekly Limit', remaining: { remainingFraction: 0.45 }, resetTime: reset7dIso }
+        ]
+       },
+       {
+        displayName: 'Claude and GPT',
+        buckets: [
+         { window: 'session', remaining: { case: 'remainingFraction', value: 0.60 }, resetTime: reset5hIso },
+         { window: 'weekly', remainingFraction: 0.25, resetTime: reset7dIso }
+        ]
+       }
+      ]
+     }
+    }));
+    return;
+   }
+   if (method === 'GetUserStatus') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (mode === 'summary-ultra20x') {
+     res.end(JSON.stringify({
+      userStatus: {
+       email: liveEmail,
+       userTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' }
+      }
+     }));
+     return;
+    }
+    if (mode === 'models-only') {
+     res.end(JSON.stringify({
+      userStatus: {
+       email: liveEmail,
+       userTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+       cascadeModelConfigData: {
+        clientModelConfigs: [
+         { label: 'Gemini 2.5 Pro', modelOrAlias: { model: 'gemini-2.5-pro' }, quotaInfo: { remainingFraction: 0.80, resetTime: reset5hIso } },
+         { label: 'Gemini 2.5 Pro High', modelOrAlias: { model: 'gemini-2.5-pro-high' }, quotaInfo: { remainingFraction: 0.65, resetTime: reset5hIso } },
+         { label: 'Gemini 2.5 Flash', modelOrAlias: { model: 'gemini-2.5-flash' }, quotaInfo: { remainingFraction: 0.90, resetTime: reset5hIso } },
+         { label: 'Claude Sonnet 4.5', modelOrAlias: { model: 'claude-sonnet-4-5' }, quotaInfo: { remainingFraction: 0.30, resetTime: reset7dIso } },
+         { label: 'Gemini 4 Argon', modelOrAlias: { model: 'gemini-4-argon' }, quotaInfo: { remainingFraction: 0.50, resetTime: reset7dIso } }
+        ]
+       }
+      }
+     }));
+     return;
+    }
+    res.end(JSON.stringify({
+     userStatus: {
+      email: liveEmail,
+      userTier: { id: 'g1-ultra-lite-tier', name: 'Google AI Ultra' },
+      planStatus: { planInfo: { planDisplayName: 'Google AI Ultra (5x)' } }
+     }
+    }));
+    return;
+   }
+   res.writeHead(404);
+   res.end();
+  });
+ });
+ await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+ t.after(() => srv.close());
+ const port = srv.address().port;
+ fs.writeFileSync(path.join(daemonDir, `hub_${port}.json`), JSON.stringify({
+  pid: process.pid,
+  httpPort: port,
+  httpsPort: 0,
+  lsVersion: '2.42.0',
+  csrfToken
+ }));
+ const env = makeIsolatedEnv(home);
+
+ // 1) Legacy token-monitor WITHOUT _quotaSummaryWindows throws Antigravity LS missing --csrf_token
+ const stateA = path.join(home, 'state-a');
+ t.after(() => { qw.resetMemoryCaches(stateA); agy.resetMemoryCaches(stateA); });
+ const warningsA = [];
+ const resA = await qw.collectAgyQuotaWindows({
+  homeDir: home,
+  stateDir: stateA,
+  env,
+  platform: 'linux',
+  timeZone: 'Asia/Shanghai',
+  nowMs: nowSec * 1000,
+  warn: (m) => warningsA.push(m),
+  probeMod: {
+   async probe() {
+    throw Object.assign(new Error('Antigravity LS missing --csrf_token'), { status: 'unavailable' });
+   }
+  }
+ });
+ assert.equal(warningsA.length, 0, 'noisy missing --csrf_token warning must be suppressed when Desktop Hub fallback succeeds');
+ assert.equal(resA.accounts[liveKey].plan, 'Google AI Ultra 5x');
+ assert.equal(resA.accounts[liveKey].hint, 'li***42@example.org');
+ const gem5hA = resA.windows.find((w) => w.accountKey === liveKey && w.pool === 'gemini' && w.kind === '5h');
+ const gem7dA = resA.windows.find((w) => w.accountKey === liveKey && w.pool === 'gemini' && w.kind === '7d');
+ const cl5hA = resA.windows.find((w) => w.accountKey === liveKey && w.pool === 'claude_gpt' && w.kind === '5h');
+ const cl7dA = resA.windows.find((w) => w.accountKey === liveKey && w.pool === 'claude_gpt' && w.kind === '7d');
+ assert.ok(gem5hA && gem7dA && cl5hA && cl7dA, 'must extract full 5h + 7d windows without probeMod._quotaSummaryWindows');
+ assert.equal(gem5hA.pts[0][1], 280);
+ assert.equal(gem7dA.pts[0][1], 550);
+ assert.equal(cl5hA.pts[0][1], 400);
+ assert.equal(cl7dA.pts[0][1], 750);
+ assert.equal(gem5hA.source, 'rpc');
+ assert.equal(gem5hA.tokens, 15000, 'recordObservedIdeAccount before attribution must attribute recent IDE tokens to liveKey');
+
+ const tlA = JSON.parse(fs.readFileSync(path.join(stateA, 'agy-auth-timeline.json'), 'utf8'));
+ assert.equal(tlA.sources['rpc:antigravity'].accountKey, liveKey);
+ assert.equal(tlA.events.at(-1).source, 'daemon-hub');
+ assert.equal(tlA.events.at(-1).accountKey, liveKey);
+
+ // Enriching ingest payload immediately after quota probe must attribute to liveKey and never leak email/csrfToken.
+ const enriched = agy.enrichIngestPayload({ deviceId: 'zms-test', history: { daily: [] } }, {
+  homeDir: home,
+  stateDir: stateA,
+  env,
+  platform: 'linux',
+  timeZone: 'Asia/Shanghai',
+  nowMs: (nowSec + 10) * 1000,
+  agyPlans: qw.getKnownAgyPlans(stateA)
+ });
+ const rawOut = JSON.stringify({ resA, enriched });
+ assert.equal(rawOut.includes(liveEmail), false);
+ assert.equal(rawOut.includes(staleEmail), false);
+ assert.equal(rawOut.includes(csrfToken), false);
+ assert.equal(enriched.agyAccounts.daily[0].accounts[liveKey].tokens, 15000);
+ assert.equal(Object.hasOwn(enriched.agyAccounts.daily[0].accounts, staleKey), false);
+ assert.equal(enriched.agyAccounts.accounts[liveKey].plan, 'Google AI Ultra 5x');
+
+ // 2) probeMod WITH _quotaSummaryWindows throwing missing --csrf_token uses _quotaSummaryWindows + refines Ultra 20x
+ mode = 'summary-ultra20x';
+ const stateB = path.join(home, 'state-b');
+ t.after(() => { qw.resetMemoryCaches(stateB); agy.resetMemoryCaches(stateB); });
+ let customParserCalls = 0;
+ const warningsB = [];
+ const resB = await qw.collectAgyQuotaWindows({
+  homeDir: home,
+  stateDir: stateB,
+  env,
+  platform: 'linux',
+  timeZone: 'Asia/Shanghai',
+  nowMs: nowSec * 1000,
+  warn: (m) => warningsB.push(m),
+  probeMod: {
+   async probe() {
+    throw Object.assign(new Error('Antigravity LS missing --csrf_token'), { status: 'unavailable' });
+   },
+   _quotaSummaryWindows(payload) {
+    customParserCalls += 1;
+    return qw._parseQuotaSummaryWindowsFallback(payload);
+   }
+  }
+ });
+ assert.equal(warningsB.length, 0);
+ assert.equal(customParserCalls, 1);
+ assert.equal(resB.accounts[liveKey].plan, 'Google AI Ultra 20x');
+ assert.equal(resB.windows.filter((w) => w.accountKey === liveKey).length, 4);
+
+ // 3) RetrieveUserQuotaSummary returns 404 -> GetUserStatus cascadeModelConfigData.clientModelConfigs fallback + unusable empty probeMod snap
+ mode = 'models-only';
+ const stateC = path.join(home, 'state-c');
+ t.after(() => { qw.resetMemoryCaches(stateC); agy.resetMemoryCaches(stateC); });
+ const warningsC = [];
+ const resC = await qw.collectAgyQuotaWindows({
+  homeDir: home,
+  stateDir: stateC,
+  env,
+  platform: 'linux',
+  timeZone: 'Asia/Shanghai',
+  nowMs: nowSec * 1000,
+  warn: (m) => warningsC.push(m),
+  probeMod: {
+   async probe() { return { accountEmail: '', accountPlan: '', windows: [] }; }
+  }
+ });
+ assert.equal(warningsC.length, 0);
+ assert.equal(resC.accounts[liveKey].plan, 'Google AI Pro');
+ const pro5h = resC.windows.find((w) => w.accountKey === liveKey && w.pool === 'gemini_pro' && w.kind === '5h');
+ const flash5h = resC.windows.find((w) => w.accountKey === liveKey && w.pool === 'gemini_flash' && w.kind === '5h');
+ const cl7dC = resC.windows.find((w) => w.accountKey === liveKey && w.pool === 'claude_gpt' && w.kind === '7d');
+ const arg7dC = resC.windows.find((w) => w.accountKey === liveKey && w.pool === 'gemini_argon' && w.kind === '7d');
+ assert.ok(pro5h && flash5h && cl7dC && arg7dC);
+ assert.equal(pro5h.pts[0][1], 350, 'lowest remainingFraction (0.65 -> 35% used) must win in Gemini Pro pool');
+ assert.equal(flash5h.pts[0][1], 100);
+ assert.equal(cl7dC.pts[0][1], 700);
+ assert.equal(arg7dC.pts[0][1], 500);
+
+ // Verify RPC call contracts
+ assert.ok(seenCalls.some((c) => c.method === 'RetrieveUserQuotaSummary' && c.body?.forceRefresh === true && c.proto === '1'));
+ assert.ok(seenCalls.some((c) => c.method === 'GetUserStatus' && c.body?.metadata?.ideName === 'antigravity' && c.proto === '1'));
+});

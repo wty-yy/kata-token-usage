@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -34,6 +35,18 @@ const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
 const CACHE_VERSION = 2;
 const TIMELINE_VERSION = 1;
 const MAX_DATE_BUCKET_ENTRIES = 8192;
+const DESKTOP_HUB_FILE_RE = /^hub_(\d+)\.json$/;
+const DESKTOP_HUB_CSRF_RE = /^[a-f0-9-]{32,}$/i;
+const DESKTOP_HUB_MAX_BYTES = 4096;
+const DESKTOP_HUB_TIMEOUT_MS = 1500;
+const DESKTOP_HUB_MAX_RESP_BYTES = 2 * 1024 * 1024;
+const DESKTOP_HUB_SERVICE = 'exa.language_server_pb.LanguageServerService';
+const DESKTOP_HUB_PROBE_METADATA = Object.freeze({
+  ideName: 'antigravity',
+  extensionName: 'antigravity',
+  ideVersion: 'unknown',
+  locale: 'en'
+});
 
 let sqliteModule;
 function loadSqlite() {
@@ -391,6 +404,235 @@ function readIdeStateEmail(file) {
   }
 }
 
+function firstTrimmedString(...values) {
+  for (let i = 0; i < values.length; i += 1) {
+    const text = typeof values[i] === 'string' ? values[i].trim() : '';
+    if (text) return text;
+  }
+  return '';
+}
+
+function readDesktopHubDescriptors(options = {}) {
+  const homeDir = options.homeDir || os.homedir();
+  const platform = options.platform || process.platform;
+  const daemonDir = options.daemonDir || path.join(homeDir, '.gemini', 'antigravity', 'daemon');
+  const shouldCheckPid = options.checkPid !== false && platform !== 'win32';
+  const killFn = typeof options.killFn === 'function' ? options.killFn : process.kill;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(daemonDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const out = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const match = DESKTOP_HUB_FILE_RE.exec(entry.name);
+    if (!match) continue;
+    const filePort = Number(match[1]);
+    if (!Number.isSafeInteger(filePort) || filePort < 1 || filePort > 65535) continue;
+
+    const filePath = path.join(daemonDir, entry.name);
+    let stat;
+    try {
+      stat = fs.lstatSync(filePath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.size <= 0 || stat.size > DESKTOP_HUB_MAX_BYTES) continue;
+
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      continue;
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
+
+    const pid = data.pid;
+    const httpPort = data.httpPort;
+    const csrfToken = data.csrfToken;
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    if (httpPort !== filePort) continue;
+    if (typeof csrfToken !== 'string' || !DESKTOP_HUB_CSRF_RE.test(csrfToken)) continue;
+
+    if (shouldCheckPid) {
+      try {
+        killFn(pid, 0);
+      } catch (err) {
+        if (err?.code !== 'EPERM') continue;
+      }
+    }
+
+    const httpsPort = Number.isSafeInteger(data.httpsPort) && data.httpsPort >= 1 && data.httpsPort <= 65535
+      ? data.httpsPort
+      : 0;
+    out.push({
+      filePath,
+      pid,
+      httpPort,
+      httpsPort,
+      lsVersion: typeof data.lsVersion === 'string' ? data.lsVersion.trim() : '',
+      csrfToken,
+      mtimeMs: stat.mtimeMs
+    });
+  }
+
+  out.sort((a, b) => (b.mtimeMs - a.mtimeMs) || (b.pid - a.pid) || (a.httpPort - b.httpPort));
+  return out;
+}
+
+function callDesktopHubRpc(desc, method, bodyObj = {}, options = {}) {
+  const port = Number(desc?.httpPort);
+  const csrfToken = typeof desc?.csrfToken === 'string' ? desc.csrfToken : '';
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    return Promise.reject(Object.assign(new Error('Invalid desktop hub port'), { status: 'unavailable' }));
+  }
+  if (!csrfToken || /[\r\n]/.test(csrfToken)) {
+    return Promise.reject(Object.assign(new Error('Invalid desktop hub CSRF token'), { status: 'unavailable' }));
+  }
+  if (typeof method !== 'string' || !/^[A-Za-z0-9_]+$/.test(method)) {
+    return Promise.reject(Object.assign(new Error('Invalid desktop hub RPC method'), { status: 'unavailable' }));
+  }
+  const signal = options.signal;
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || Object.assign(new Error('Desktop hub RPC aborted'), { status: 'unavailable' }));
+  }
+
+  const timeoutMs = Math.max(1, Number(options.timeoutMs) || DESKTOP_HUB_TIMEOUT_MS);
+  const payloadBuf = Buffer.from(JSON.stringify(bodyObj && typeof bodyObj === 'object' ? bodyObj : {}), 'utf8');
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let req = null;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(val);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      try { req?.destroy(); } catch {}
+      finish(reject, err);
+    };
+    const onAbort = () => fail(signal.reason || Object.assign(new Error(`${method} aborted`), { status: 'unavailable' }));
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
+    timer = setTimeout(() => {
+      fail(Object.assign(new Error(`${method} timed out`), { status: 'unavailable' }));
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'POST',
+      path: `/${DESKTOP_HUB_SERVICE}/${method}`,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': payloadBuf.length,
+        'Connect-Protocol-Version': '1',
+        'x-codeium-csrf-token': csrfToken
+      },
+      agent: false
+    }, (res) => {
+      const chunks = [];
+      let totalBytes = 0;
+      res.on('data', (chunk) => {
+        totalBytes += chunk.length;
+        if (totalBytes > DESKTOP_HUB_MAX_RESP_BYTES) {
+          res.destroy();
+          fail(Object.assign(new Error(`${method} response too large`), { status: 'unavailable' }));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('aborted', () => fail(Object.assign(new Error(`${method} response aborted`), { status: 'unavailable' })));
+      res.on('error', (err) => fail(Object.assign(new Error(err?.message || `${method} response error`), { status: 'unavailable' })));
+      res.on('end', () => {
+        if (settled) return;
+        const text = Buffer.concat(chunks).toString('utf8');
+        if (res.statusCode === 200) {
+          if (!text.trim()) {
+            finish(resolve, {});
+            return;
+          }
+          try {
+            finish(resolve, JSON.parse(text));
+          } catch (err) {
+            finish(reject, Object.assign(new Error(`${method} parse error: ${err.message}`), { status: 'unavailable' }));
+          }
+          return;
+        }
+        let status = (res.statusCode === 401 || res.statusCode === 403) ? 'unauthorized' : 'unavailable';
+        try {
+          const parsed = JSON.parse(text);
+          const msg = String(parsed?.message || parsed?.error || '').toLowerCase();
+          if (msg.includes('csrf')) status = 'unauthorized';
+        } catch {}
+        const err = Object.assign(new Error(`${method} returned ${res.statusCode}`), { status, httpStatus: res.statusCode });
+        finish(reject, err);
+      });
+    });
+
+    req.on('error', (err) => {
+      fail(err?.status ? err : Object.assign(new Error(err?.message || `${method} request failed`), { status: 'unavailable' }));
+    });
+    req.end(payloadBuf);
+  });
+}
+
+async function probeDesktopHubIdentity(options = {}) {
+  const descriptors = Array.isArray(options.descriptors)
+    ? options.descriptors
+    : readDesktopHubDescriptors(options);
+  if (descriptors.length === 0) return null;
+
+  const timeoutMs = options.timeoutMs ?? DESKTOP_HUB_TIMEOUT_MS;
+  const rpcFn = typeof options.callRpc === 'function' ? options.callRpc : callDesktopHubRpc;
+
+  for (let i = 0; i < descriptors.length; i += 1) {
+    if (options.signal?.aborted) return null;
+    const descriptor = descriptors[i];
+    let raw;
+    try {
+      raw = await rpcFn(
+        descriptor,
+        'GetUserStatus',
+        { metadata: DESKTOP_HUB_PROBE_METADATA },
+        { timeoutMs, signal: options.signal }
+      );
+    } catch {
+      continue;
+    }
+    const userStatus = raw?.userStatus && typeof raw.userStatus === 'object' ? raw.userStatus : null;
+    const email = normalizeEmail(userStatus?.email || '');
+    if (!email) continue;
+    const tierId = typeof userStatus?.userTier?.id === 'string' ? userStatus.userTier.id.trim() : '';
+    const planInfo = userStatus?.planStatus?.planInfo && typeof userStatus.planStatus.planInfo === 'object'
+      ? userStatus.planStatus.planInfo
+      : null;
+    const planName = firstTrimmedString(
+      userStatus?.userTier?.name,
+      planInfo?.planDisplayName,
+      planInfo?.displayName,
+      planInfo?.productName,
+      planInfo?.planName,
+      planInfo?.planShortName
+    );
+    return { email, tierId, planName, planInfo, raw, descriptor };
+  }
+  return null;
+}
+
 function defaultStateDir(options = {}) {
   if (options.stateDir) return options.stateDir;
   if (typeof options.env?.TOKEN_MONITOR_AGY_STATE_DIR === 'string' && options.env.TOKEN_MONITOR_AGY_STATE_DIR.trim()) {
@@ -552,6 +794,16 @@ function sampleAuthSources(options = {}) {
     const prevHintForAccount = prev && prev.accountKey === accountKey ? (prev.hint || '') : '';
     const resolvedHint = preferBetterHint(hint, prevHintForAccount);
     const hintChanged = Boolean(resolvedHint && prev && prev.accountKey === accountKey && prev.hint !== resolvedHint);
+    const rpcSrc = timeline.sources['rpc:antigravity'];
+    const hasLiveRpc = Boolean(rpcSrc && ACCOUNT_KEY_RE.test(rpcSrc.accountKey || ''));
+    const rpcObservedAtMs = hasLiveRpc ? (Number(rpcSrc.observedAtMs) || Number(rpcSrc.mtimeMs) || 0) : 0;
+    const latestIde = latestIdeEvent(timeline);
+    const latestFromLiveRpc = Boolean(latestIde && (latestIde.source === 'rpc' || latestIde.source === 'daemon-hub'));
+    const staticEmailChanged = Boolean(prev && ACCOUNT_KEY_RE.test(prev.accountKey || '') && prev.accountKey !== accountKey);
+    const suppressStaticRevert = Boolean(
+      hasLiveRpc
+      && (info.mtimeMs <= rpcObservedAtMs || (latestFromLiveRpc && !staticEmailChanged))
+    );
     timeline.sources[filePath] = {
       kind: 'ide',
       mtimeMs: info.mtimeMs,
@@ -559,15 +811,14 @@ function sampleAuthSources(options = {}) {
       stamp: info.stamp,
       accountKey,
       hint: resolvedHint,
-      observedAtMs: nowMs
+      observedAtMs: suppressStaticRevert ? (prev?.observedAtMs || Math.min(nowMs, info.mtimeMs)) : nowMs
     };
     if (upgradeTimelineLegacyHints(timeline, accountKey, hint)) {
       persistDirty = true;
     }
     if (changed) {
       persistDirty = true;
-      const latestIde = latestIdeEvent(timeline);
-      if (!latestIde || latestIde.accountKey !== accountKey) {
+      if (!suppressStaticRevert && (!latestIde || latestIde.accountKey !== accountKey)) {
         const eventTs = prev ? Math.min(nowMs, Math.max(info.mtimeMs, prev.observedAtMs || 0)) : nowMs;
         timeline.events.push({ tsMs: eventTs, kind: 'ide', source: path.basename(filePath), accountKey, hint: resolvedHint });
         if (timeline.events.length > MAX_TIMELINE_EVENTS) {
@@ -2002,14 +2253,55 @@ function startAuthWatcher(options = {}) {
   const rediscoverMs = options.rediscoverIntervalMs ?? SOURCE_REDISCOVER_INTERVAL_MS;
   let cachedSources = options.sources || null;
   let lastDiscoverAt = cachedSources ? Date.now() : 0;
+  const disableHubProbe = options.disableDesktopHubProbe === true;
+  let hubProbeInFlight = false;
+  let stopped = false;
+  let activeAbort = null;
+
+  const runHubProbe = () => {
+    if (disableHubProbe || hubProbeInFlight || stopped) return;
+    hubProbeInFlight = true;
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    activeAbort = ac;
+    const probeFn = typeof options.probeDesktopHubIdentity === 'function'
+      ? options.probeDesktopHubIdentity
+      : probeDesktopHubIdentity;
+    Promise.resolve()
+      .then(() => probeFn({
+        homeDir: options.homeDir,
+        platform: options.platform,
+        timeoutMs: options.hubProbeTimeoutMs ?? DESKTOP_HUB_TIMEOUT_MS,
+        checkPid: options.checkPid,
+        daemonDir: options.daemonDir,
+        signal: ac?.signal
+      }))
+      .then((identity) => {
+        if (stopped || !identity?.email) return;
+        const obsNowMs = typeof options.nowFn === 'function' ? options.nowFn() : Date.now();
+        recordObservedIdeAccount({
+          email: identity.email,
+          stateDir: options.stateDir,
+          env: options.env,
+          source: 'daemon-hub',
+          nowMs: obsNowMs,
+          persist: options.persist ?? true
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (activeAbort === ac) activeAbort = null;
+        hubProbeInFlight = false;
+      });
+  };
 
   const tick = () => {
-    const now = Date.now();
+    const now = typeof options.nowFn === 'function' ? options.nowFn() : Date.now();
     if (!options.sources && (!cachedSources || now - lastDiscoverAt >= rediscoverMs)) {
       cachedSources = discoverAgySources(options);
       lastDiscoverAt = now;
     }
     sampleAuthSources({ ...options, sources: cachedSources || discoverAgySources(options), nowMs: now });
+    runHubProbe();
   };
 
   try { tick(); } catch {}
@@ -2018,7 +2310,14 @@ function startAuthWatcher(options = {}) {
     try { tick(); } catch {}
   }, intervalMs);
   if (typeof timer.unref === 'function') timer.unref();
-  return { stop() { clearInterval(timer); } };
+  return {
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+      try { activeAbort?.abort(); } catch {}
+      activeAbort = null;
+    }
+  };
 }
 
 function summarizeLocalAccounts(options = {}) {
@@ -2179,6 +2478,9 @@ module.exports = {
   discoverAgySources,
   readIdeStateEmail,
   readOauthEmail,
+  readDesktopHubDescriptors,
+  callDesktopHubRpc,
+  probeDesktopHubIdentity,
   sourceStatWithWal,
   parseGlogTs,
   weightedUnits,

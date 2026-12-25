@@ -424,7 +424,13 @@ async function createApp(options = {}) {
     digest: crypto.createHash('sha256').update(user.token).digest()
   }));
 
-  const archive = new HistoryArchive(path.join(dataDir, 'history.sqlite'));
+  const accountReattributionsFile = options.accountReattributionsFile !== undefined
+    ? options.accountReattributionsFile
+    : path.join(dataDir, 'account-reattributions.json');
+  const archive = new HistoryArchive(path.join(dataDir, 'history.sqlite'), {
+    reattributionsFile: accountReattributionsFile,
+    ...(options.accountReattributions !== undefined ? { accountReattributions: options.accountReattributions } : {})
+  });
   const currentTime = () => (options.now ? options.now() : Date.now());
   archive.startUploadTracking(currentTime());
   const namesFile = path.join(dataDir, 'device-names.json');

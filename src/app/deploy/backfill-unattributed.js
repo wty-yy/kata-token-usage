@@ -21,34 +21,39 @@ function getDatabaseSync() {
 
 const USER_ID_RE = /^[a-z0-9-]{1,40}$/;
 const AGY_ACCOUNT_RE = /^agy_[0-9a-f]{12}$/;
+const CODEX_ACCOUNT_RE = /^codex_[0-9a-f]{12}$/;
+const ACCOUNT_KEY_RE = /^(?:agy|codex)_[0-9a-f]{12}$/;
+const STORED_ACCOUNT_KEY_RE = /^(?:(?:agy|codex)_[0-9a-f]{12}|unattributed)$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DEFAULT_DATA_DIR = path.resolve(__dirname, '..', 'data');
 
-const VALUE_FLAGS = new Set(['--user', '--device', '--account', '--from', '--to', '--data-dir', '--backup-dir']);
+const VALUE_FLAGS = new Set(['--user', '--device', '--from-account', '--account', '--from', '--to', '--data-dir', '--backup-dir']);
 const BOOL_FLAGS = new Set(['--help', '-h', '--list', '--apply', '--json', '--no-backup']);
 
 function usageText() {
   return [
     'Usage:',
-    '  node deploy/backfill-unattributed.js --list [--user <userId>] [--device <deviceId>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--data-dir <dir>] [--json]',
-    '  node deploy/backfill-unattributed.js --user <userId> --device <deviceId> --account <agy_...> --from YYYY-MM-DD --to YYYY-MM-DD [--apply] [--data-dir <dir>] [--no-backup] [--json]',
+    '  node deploy/backfill-unattributed.js --list [--user <userId>] [--device <deviceId>] [--from-account <accountKey>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--data-dir <dir>] [--json]',
+    '  node deploy/backfill-unattributed.js --user <userId> --device <deviceId> [--from-account <accountKey>] --account <agy_...> --from YYYY-MM-DD --to YYYY-MM-DD [--apply] [--data-dir <dir>] [--no-backup] [--json]',
     '',
     'Safely backfill confirmed single-account pre-tracking `unattributed` Antigravity daily history',
-    'into an `agy_<12hex>` account in data/history.sqlite (dry-run by default; zero writes unless --apply).',
+    '(or re-attribute a misattributed source account via --from-account) into a target account in',
+    'data/history.sqlite (dry-run by default; zero writes unless --apply).',
     '',
     'Options:',
-    '  --list                 Inspect existing unattributed (user, device, date) daily rows (read-only)',
-    '  --user <userId>        Lowercase user ID (validated against config/users.json if present)',
-    '  --device <deviceId>    Exact device ID in account_history (use --list to inspect)',
-    '  --account <agy_...>    Target Antigravity account key matching /^agy_[0-9a-f]{12}$/',
-    '  --from <YYYY-MM-DD>    Start date (inclusive)',
-    '  --to <YYYY-MM-DD>      End date (inclusive, must be >= --from)',
-    '  --apply                Commit changes in a single atomic SQLite transaction (default: dry-run)',
-    '  --data-dir <dir>       Override data directory containing history.sqlite (default: ../data)',
-    '  --backup-dir <dir>     Override backup directory (default: <root>/backups)',
-    '  --no-backup            Skip pre-backfill SQLite backup when running with --apply',
-    '  --json                 Emit machine-readable JSON to stdout',
-    '  -h, --help             Show this help message',
+    '  --list                       Inspect existing daily rows for --from-account (default: unattributed; read-only)',
+    '  --user <userId>              Lowercase user ID (validated against config/users.json if present)',
+    '  --device <deviceId>          Exact device ID in account_history (use --list to inspect)',
+    '  --from-account <accountKey>  Source account key (`unattributed` [default] or `(agy|codex)_[0-9a-f]{12}`)',
+    '  --account <accountKey>       Target account key (matching /^agy_[0-9a-f]{12}$/ or same provider as --from-account)',
+    '  --from <YYYY-MM-DD>          Start date (inclusive)',
+    '  --to <YYYY-MM-DD>            End date (inclusive, must be >= --from)',
+    '  --apply                      Commit changes in a single atomic SQLite transaction (default: dry-run)',
+    '  --data-dir <dir>             Override data directory containing history.sqlite (default: ../data)',
+    '  --backup-dir <dir>           Override backup directory (default: <root>/backups)',
+    '  --no-backup                  Skip pre-backfill SQLite backup when running with --apply',
+    '  --json                       Emit machine-readable JSON to stdout',
+    '  -h, --help                   Show this help message',
     ''
   ].join('\n');
 }
@@ -77,6 +82,7 @@ function parseArgs(argv) {
     noBackup: false,
     user: null,
     device: null,
+    fromAccount: 'unattributed',
     account: null,
     from: null,
     to: null,
@@ -122,6 +128,7 @@ function parseArgs(argv) {
       }
       if (flag === '--user') opts.user = value;
       else if (flag === '--device') opts.device = value;
+      else if (flag === '--from-account') opts.fromAccount = value;
       else if (flag === '--account') opts.account = value;
       else if (flag === '--from') opts.from = value;
       else if (flag === '--to') opts.to = value;
@@ -145,6 +152,10 @@ function parseArgs(argv) {
   if (opts.backupDir !== null) {
     if (!String(opts.backupDir).trim()) throw new Error('Invalid --backup-dir: must be a non-empty path');
     opts.backupDir = path.resolve(opts.backupDir);
+  }
+
+  if (!STORED_ACCOUNT_KEY_RE.test(opts.fromAccount)) {
+    throw new Error(`Invalid --from-account "${opts.fromAccount}": must be "unattributed" or match /^(?:agy|codex)_[0-9a-f]{12}$/`);
   }
 
   if (opts.list) {
@@ -184,8 +195,15 @@ function parseArgs(argv) {
   if (!opts.account) {
     throw new Error('Missing required option --account <agy_...>');
   }
-  if (!AGY_ACCOUNT_RE.test(opts.account)) {
+  if (CODEX_ACCOUNT_RE.test(opts.fromAccount)) {
+    if (!CODEX_ACCOUNT_RE.test(opts.account)) {
+      throw new Error(`Invalid --account "${opts.account}": must match /^codex_[0-9a-f]{12}$/ when --from-account is a Codex account`);
+    }
+  } else if (!AGY_ACCOUNT_RE.test(opts.account)) {
     throw new Error(`Invalid --account "${opts.account}": must match /^agy_[0-9a-f]{12}$/ (Antigravity accounts only)`);
+  }
+  if (opts.fromAccount === opts.account) {
+    throw new Error(`Invalid --from-account / --account: source and target accounts must differ ("${opts.account}")`);
   }
   if (!opts.from) {
     throw new Error('Missing required option --from YYYY-MM-DD');
@@ -255,7 +273,7 @@ function loadPrivateAccountHints(privateAccountsPath) {
   const out = new Map();
   if (!raw || typeof raw !== 'object') return out;
   for (const [key, meta] of Object.entries(raw)) {
-    if (!AGY_ACCOUNT_RE.test(key) || !meta || typeof meta !== 'object') continue;
+    if (!ACCOUNT_KEY_RE.test(key) || !meta || typeof meta !== 'object') continue;
     const hint = sanitizeMaskedEmailHint(meta.hint || '');
     const plan = typeof meta.plan === 'string' ? meta.plan.trim() : '';
     out.set(key, { hint, plan });
@@ -373,8 +391,8 @@ function runList(opts, paths) {
 
   const db = openReadOnlyDb(paths.dbPath);
   try {
-    const clauses = ["account_key = 'unattributed'", "kind = 'daily'"];
-    const params = [];
+    const clauses = ['account_key = ?', "kind = 'daily'"];
+    const params = [opts.fromAccount];
     if (opts.user !== null) {
       clauses.push('user_id = ?');
       params.push(opts.user);
@@ -399,16 +417,19 @@ function runList(opts, paths) {
       ORDER BY user_id ASC, device_id ASC, bucket ASC
     `).all(...params);
 
-    const stmtDayAgy = db.prepare(`
+    const providerPrefix = CODEX_ACCOUNT_RE.test(opts.fromAccount) ? 'codex_%' : 'agy_%';
+    const providerRe = CODEX_ACCOUNT_RE.test(opts.fromAccount) ? CODEX_ACCOUNT_RE : AGY_ACCOUNT_RE;
+    const stmtDayPeer = db.prepare(`
       SELECT account_key
       FROM account_history
-      WHERE user_id = ? AND device_id = ? AND kind = 'daily' AND bucket = ? AND account_key LIKE 'agy_%'
+      WHERE user_id = ? AND device_id = ? AND kind = 'daily' AND bucket = ?
+        AND account_key LIKE ? AND account_key != ?
       ORDER BY account_key ASC
     `);
-    const stmtDevAgy = db.prepare(`
+    const stmtDevPeer = db.prepare(`
       SELECT DISTINCT account_key
       FROM account_history
-      WHERE user_id = ? AND device_id = ? AND account_key LIKE 'agy_%'
+      WHERE user_id = ? AND device_id = ? AND account_key LIKE ?
       ORDER BY account_key ASC
     `);
 
@@ -417,7 +438,7 @@ function runList(opts, paths) {
     let totalCost = 0;
 
     for (const r of rows) {
-      const parsed = parseAccountPayload(r.payload, `${r.user_id}/${r.device_id}/unattributed/${r.bucket}`);
+      const parsed = parseAccountPayload(r.payload, `${r.user_id}/${r.device_id}/${opts.fromAccount}/${r.bucket}`);
       const tokens = Number(parsed.tokens) || 0;
       const cost = Number(parsed.cost) || 0;
       const messages = Number(parsed.messages) || 0;
@@ -425,9 +446,9 @@ function runList(opts, paths) {
 
       let group = groupMap.get(key);
       if (!group) {
-        const knownAgyAccounts = stmtDevAgy.all(r.user_id, r.device_id)
+        const knownAgyAccounts = stmtDevPeer.all(r.user_id, r.device_id, providerPrefix)
           .map((x) => x.account_key)
-          .filter((k) => AGY_ACCOUNT_RE.test(k));
+          .filter((k) => providerRe.test(k));
         group = {
           userId: r.user_id,
           deviceId: r.device_id,
@@ -446,9 +467,9 @@ function runList(opts, paths) {
         groupMap.set(key, group);
       }
 
-      const existingAgyAccounts = stmtDayAgy.all(r.user_id, r.device_id, r.bucket)
+      const existingAgyAccounts = stmtDayPeer.all(r.user_id, r.device_id, r.bucket, providerPrefix, opts.fromAccount)
         .map((x) => x.account_key)
-        .filter((k) => AGY_ACCOUNT_RE.test(k));
+        .filter((k) => providerRe.test(k));
 
       group.days += 1;
       group.lastDate = r.bucket;
@@ -472,6 +493,7 @@ function runList(opts, paths) {
       filters: {
         user: opts.user,
         device: opts.device,
+        fromAccount: opts.fromAccount,
         from: opts.from,
         to: opts.to
       },
@@ -493,12 +515,14 @@ function runList(opts, paths) {
 }
 
 function printListHuman(result) {
+  const fromAccount = result.filters?.fromAccount || 'unattributed';
+  const providerLabel = CODEX_ACCOUNT_RE.test(fromAccount) ? 'codex' : 'agy';
   console.log(`Database: ${result.dbPath}`);
   if (result.totalRows === 0) {
-    console.log('No unattributed daily rows found.');
+    console.log(`No ${fromAccount} daily rows found.`);
     return;
   }
-  console.log(`Found ${result.totalRows} unattributed daily row(s) across ${result.groups.length} (user, device) pair(s):`);
+  console.log(`Found ${result.totalRows} ${fromAccount} daily row(s) across ${result.groups.length} (user, device) pair(s):`);
   for (const g of result.groups) {
     const nameTag = g.deviceName ? ` (${g.deviceName})` : '';
     const agyText = g.knownAgyAccounts.length > 0
@@ -507,7 +531,7 @@ function printListHuman(result) {
     console.log('');
     console.log(`- user=${g.userId}  device=${g.deviceId}${nameTag}`);
     console.log(`  range=${g.firstDate}..${g.lastDate} (${g.days} day(s))  tokens=${formatNumber(g.tokens)}  cost=${formatCost(g.cost)}`);
-    console.log(`  known agy accounts on device: ${agyText}`);
+    console.log(`  known ${providerLabel} accounts on device: ${agyText}`);
     for (const row of g.rows) {
       const boundary = row.existingAgyAccounts.length > 0
         ? `  [boundary: already has ${row.existingAgyAccounts.join(', ')}]`
@@ -516,7 +540,7 @@ function printListHuman(result) {
     }
   }
   console.log('');
-  console.log(`Total unattributed: ${formatNumber(result.totalTokens)} tokens, ${formatCost(result.totalCost)}`);
+  console.log(`Total ${fromAccount}: ${formatNumber(result.totalTokens)} tokens, ${formatCost(result.totalCost)}`);
 }
 
 function inspectPlan(db, opts, paths, usersConfig, privateHints) {
@@ -539,19 +563,20 @@ function inspectPlan(db, opts, paths, usersConfig, privateHints) {
     warnings.push(`Device "${opts.device}" for user "${opts.user}" has no rows in account_history. Use --list to inspect device IDs.`);
   }
 
+  const sourceMeta = privateHints.get(opts.fromAccount) || null;
   const targetSeenInDb = db.prepare('SELECT 1 FROM account_history WHERE account_key = ? LIMIT 1').get(opts.account);
   const targetMeta = privateHints.get(opts.account) || null;
   if (!targetSeenInDb && !targetMeta) {
     warnings.push(`Target account "${opts.account}" was not previously seen in account_history or agy-accounts-private.json.`);
   }
 
-  const unattrRows = db.prepare(`
+  const sourceRows = db.prepare(`
     SELECT bucket, payload
     FROM account_history
-    WHERE user_id = ? AND device_id = ? AND account_key = 'unattributed'
+    WHERE user_id = ? AND device_id = ? AND account_key = ?
       AND kind = 'daily' AND bucket >= ? AND bucket <= ?
     ORDER BY bucket ASC
-  `).all(opts.user, opts.device, opts.from, opts.to);
+  `).all(opts.user, opts.device, opts.fromAccount, opts.from, opts.to);
 
   const stmtTargetDay = db.prepare(`
     SELECT payload
@@ -567,10 +592,10 @@ function inspectPlan(db, opts, paths, usersConfig, privateHints) {
   let pureMoveCount = 0;
   let boundaryMergeCount = 0;
 
-  for (const row of unattrRows) {
+  for (const row of sourceRows) {
     const date = row.bucket;
-    const unattr = parseAccountPayload(row.payload, `${opts.user}/${opts.device}/unattributed/${date}`);
-    unattr.date = date;
+    const sourceRow = parseAccountPayload(row.payload, `${opts.user}/${opts.device}/${opts.fromAccount}/${date}`);
+    sourceRow.date = date;
     const existingRaw = stmtTargetDay.get(opts.user, opts.device, opts.account, date);
     let existing = null;
     if (existingRaw) {
@@ -579,12 +604,12 @@ function inspectPlan(db, opts, paths, usersConfig, privateHints) {
     }
 
     const merged = existing
-      ? mergeAccountRows([existing, unattr], 'date')[0]
-      : mergeAccountRows([unattr], 'date')[0];
+      ? mergeAccountRows([existing, sourceRow], 'date')[0]
+      : mergeAccountRows([sourceRow], 'date')[0];
 
-    const movedTokens = Number(unattr.tokens) || 0;
-    const movedCost = Number(unattr.cost) || 0;
-    const movedMessages = Number(unattr.messages) || 0;
+    const movedTokens = Number(sourceRow.tokens) || 0;
+    const movedCost = Number(sourceRow.cost) || 0;
+    const movedMessages = Number(sourceRow.messages) || 0;
     const boundaryMerge = Boolean(existing);
 
     if (boundaryMerge) boundaryMergeCount += 1;
@@ -612,6 +637,7 @@ function inspectPlan(db, opts, paths, usersConfig, privateHints) {
 
   return {
     warnings,
+    sourceHint: sourceMeta?.hint || '',
     targetHint: targetMeta?.hint || '',
     matchedRows: dates.length,
     pureMoveCount,
@@ -639,6 +665,8 @@ function runDryRun(opts, paths) {
       dbPath: paths.dbPath,
       user: opts.user,
       device: opts.device,
+      fromAccount: opts.fromAccount,
+      fromAccountHint: plan.sourceHint,
       account: opts.account,
       accountHint: plan.targetHint,
       from: opts.from,
@@ -667,17 +695,19 @@ function runDryRun(opts, paths) {
 }
 
 function printDryRunHuman(result) {
+  const fromAccount = result.fromAccount || 'unattributed';
+  const fromHintSuffix = result.fromAccountHint ? ` (${result.fromAccountHint})` : '';
   const hintSuffix = result.accountHint ? ` (${result.accountHint})` : '';
   console.log('[DRY-RUN] No database changes will be written.');
   console.log(`Database : ${result.dbPath}`);
   console.log(`Scope    : user=${result.user}  device=${result.device}  range=${result.from}..${result.to}`);
-  console.log(`Target   : unattributed -> ${result.account}${hintSuffix}`);
+  console.log(`Target   : ${fromAccount}${fromHintSuffix} -> ${result.account}${hintSuffix}`);
   for (const w of result.warnings) {
     console.error(`Warning: ${w}`);
   }
   if (result.matchedRows === 0) {
     console.log('');
-    console.log('No matching unattributed daily rows found in range. Nothing to backfill.');
+    console.log(`No matching ${fromAccount} daily rows found in range. Nothing to backfill.`);
     return;
   }
   console.log('');
@@ -695,7 +725,7 @@ function printDryRunHuman(result) {
   }
   console.log('');
   console.log(`Total to move   : ${formatNumber(result.totalTokens)} tokens, ${formatCost(result.totalCost)} (${formatNumber(result.totalMessages)} messages)`);
-  console.log(`Affected months : ${result.affectedMonths.join(', ')} (monthly rollups will be recomputed for both unattributed and ${result.account})`);
+  console.log(`Affected months : ${result.affectedMonths.join(', ')} (monthly rollups will be recomputed for both ${fromAccount} and ${result.account})`);
   console.log('');
   console.log('Re-run with --apply to create a 0600 SQLite backup and commit this backfill.');
 }
@@ -725,6 +755,8 @@ function runApply(opts, paths) {
       dbPath: paths.dbPath,
       user: opts.user,
       device: opts.device,
+      fromAccount: opts.fromAccount,
+      fromAccountHint: prePlan.sourceHint,
       account: opts.account,
       accountHint: prePlan.targetHint,
       from: opts.from,
@@ -759,7 +791,7 @@ function runApply(opts, paths) {
     const stmtSelectRange = db.prepare(`
       SELECT bucket, payload
       FROM account_history
-      WHERE user_id = ? AND device_id = ? AND account_key = 'unattributed'
+      WHERE user_id = ? AND device_id = ? AND account_key = ?
         AND kind = 'daily' AND bucket >= ? AND bucket <= ?
       ORDER BY bucket ASC
     `);
@@ -801,11 +833,11 @@ function runApply(opts, paths) {
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      const matched = stmtSelectRange.all(opts.user, opts.device, opts.from, opts.to);
+      const matched = stmtSelectRange.all(opts.user, opts.device, opts.fromAccount, opts.from, opts.to);
       for (const row of matched) {
         const date = row.bucket;
-        const unattr = parseAccountPayload(row.payload, `${opts.user}/${opts.device}/unattributed/${date}`);
-        unattr.date = date;
+        const sourceRow = parseAccountPayload(row.payload, `${opts.user}/${opts.device}/${opts.fromAccount}/${date}`);
+        sourceRow.date = date;
 
         const existingRaw = stmtGetTargetDay.get(opts.user, opts.device, opts.account, date);
         let existing = null;
@@ -815,19 +847,19 @@ function runApply(opts, paths) {
         }
 
         const merged = existing
-          ? mergeAccountRows([existing, unattr], 'date')[0]
-          : mergeAccountRows([unattr], 'date')[0];
+          ? mergeAccountRows([existing, sourceRow], 'date')[0]
+          : mergeAccountRows([sourceRow], 'date')[0];
 
         stmtUpsertAccount.run(opts.user, opts.device, opts.account, 'daily', date, JSON.stringify(merged));
-        stmtDeleteAccountDay.run(opts.user, opts.device, 'unattributed', date);
+        stmtDeleteAccountDay.run(opts.user, opts.device, opts.fromAccount, date);
 
         const boundaryMerge = Boolean(existing);
         if (boundaryMerge) boundaryMergeCount += 1;
         else pureMoveCount += 1;
 
-        const movedTokens = Number(unattr.tokens) || 0;
-        const movedCost = Number(unattr.cost) || 0;
-        const movedMessages = Number(unattr.messages) || 0;
+        const movedTokens = Number(sourceRow.tokens) || 0;
+        const movedCost = Number(sourceRow.cost) || 0;
+        const movedMessages = Number(sourceRow.messages) || 0;
         totalTokens += movedTokens;
         totalCost += movedCost;
         totalMessages += movedMessages;
@@ -851,24 +883,29 @@ function runApply(opts, paths) {
       const sortedMonths = [...touchedMonths].sort();
       for (const month of sortedMonths) {
         const summary = { month };
-        for (const [label, acctKey] of [['unattributed', 'unattributed'], ['target', opts.account]]) {
+        for (const [label, acctKey] of [['source', opts.fromAccount], ['target', opts.account]]) {
           const dailyRows = stmtSelectMonthDaily.all(opts.user, opts.device, acctKey, `${month}-%`).map((r) => {
             const parsed = parseAccountPayload(r.payload, `${opts.user}/${opts.device}/${acctKey}/${month}`);
             parsed.month = month;
             return parsed;
           });
+          let entry;
           if (dailyRows.length === 0) {
             stmtDeleteAccountMonth.run(opts.user, opts.device, acctKey, month);
-            summary[label] = { action: 'deleted', days: 0, tokens: 0, cost: 0 };
+            entry = { action: 'deleted', days: 0, tokens: 0, cost: 0 };
           } else {
             const rolled = mergeAccountRows(dailyRows, 'month')[0];
             stmtUpsertAccount.run(opts.user, opts.device, acctKey, 'monthly', month, JSON.stringify(rolled));
-            summary[label] = {
+            entry = {
               action: 'recomputed',
               days: dailyRows.length,
               tokens: rolled.tokens,
               cost: rolled.cost
             };
+          }
+          summary[label] = entry;
+          if (label === 'source' && opts.fromAccount === 'unattributed') {
+            summary.unattributed = entry;
           }
         }
         monthlyRollups.push(summary);
@@ -889,6 +926,8 @@ function runApply(opts, paths) {
       dbPath: paths.dbPath,
       user: opts.user,
       device: opts.device,
+      fromAccount: opts.fromAccount,
+      fromAccountHint: prePlan.sourceHint,
       account: opts.account,
       accountHint: prePlan.targetHint,
       from: opts.from,
@@ -918,19 +957,21 @@ function runApply(opts, paths) {
 }
 
 function printApplyHuman(result) {
+  const fromAccount = result.fromAccount || 'unattributed';
+  const fromHintSuffix = result.fromAccountHint ? ` (${result.fromAccountHint})` : '';
   const hintSuffix = result.accountHint ? ` (${result.accountHint})` : '';
   for (const w of result.warnings) {
     console.error(`Warning: ${w}`);
   }
   if (result.noop) {
-    console.log(`[NO-OP] No matching unattributed daily rows found for user=${result.user} device=${result.device} range=${result.from}..${result.to}. Nothing changed.`);
+    console.log(`[NO-OP] No matching ${fromAccount} daily rows found for user=${result.user} device=${result.device} range=${result.from}..${result.to}. Nothing changed.`);
     return;
   }
   console.log('[APPLIED] Backfill committed atomically.');
   console.log(`Database        : ${result.dbPath}`);
   console.log(`Backup          : ${result.backupPath || '(skipped via --no-backup)'}`);
   console.log(`Scope           : user=${result.user}  device=${result.device}  range=${result.from}..${result.to}`);
-  console.log(`Target          : unattributed -> ${result.account}${hintSuffix}`);
+  console.log(`Target          : ${fromAccount}${fromHintSuffix} -> ${result.account}${hintSuffix}`);
   console.log(`Rows moved      : ${result.matchedRows} (${result.pureMoveCount} pure move, ${result.boundaryMergeCount} boundary merge)`);
   console.log(`Totals moved    : ${formatNumber(result.totalTokens)} tokens, ${formatCost(result.totalCost)} (${formatNumber(result.totalMessages)} messages)`);
   for (const d of result.dates) {
@@ -939,13 +980,14 @@ function printApplyHuman(result) {
   }
   console.log('Monthly rollups :');
   for (const m of result.monthlyRollups) {
-    const uDesc = m.unattributed.action === 'deleted'
+    const sRollup = m.source || m.unattributed;
+    const uDesc = sRollup.action === 'deleted'
       ? 'deleted (0 daily rows left)'
-      : `${formatNumber(m.unattributed.tokens)} tokens across ${m.unattributed.days} day(s)`;
+      : `${formatNumber(sRollup.tokens)} tokens across ${sRollup.days} day(s)`;
     const tDesc = m.target.action === 'deleted'
       ? 'deleted'
       : `${formatNumber(m.target.tokens)} tokens (${formatCost(m.target.cost)}) across ${m.target.days} day(s)`;
-    console.log(`  ${m.month}  unattributed=${uDesc} | ${result.account}=${tDesc}`);
+    console.log(`  ${m.month}  ${fromAccount}=${uDesc} | ${result.account}=${tDesc}`);
   }
   console.log('');
   console.log('Next steps to refresh in-memory server cache & Cloudflare KV:');

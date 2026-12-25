@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { createApp, computeCanonicalClientVersion } = require('../src/server');
-const { HistoryArchive } = require('../src/archive');
+const { HistoryArchive, normalizeAccountReattributionRules } = require('../src/archive');
 const {
   ACCOUNT_KEY_RE,
   STORED_ACCOUNT_KEY_RE,
@@ -4433,4 +4433,583 @@ test('mid-cycle quota reset: predicate, segmented merge/thinning, mixed-fleet sa
   assert.equal(winJitterFresh.u, 20);
   assert.equal(winJitterFresh.rf, jitterRefillSec);
   assert.deepEqual(winJitterFresh.p, [100, 561, 1001, 20]);
+});
+
+test('account-reattributions.json: strict validation, hot-reload remap, mid-day merge without double-counting, isolation, and restart persistence', async (t) => {
+  const fromAcct = 'agy_aaaa11112222';
+  const toAcct = 'agy_bbbb33334444';
+  const codexFrom = 'codex_1111aaaa2222';
+  const codexTo = 'codex_3333bbbb4444';
+
+  // 1. Strict rule normalization & validation (supports array or { rules: [...] })
+  const validA = {
+    userId: 'user-a',
+    deviceId: 'dev-ubuntu',
+    fromDate: '2026-12-25',
+    toDate: '2026-12-25',
+    fromAccount: fromAcct,
+    toAccount: toAcct,
+    note: 'operator comment ignored cleanly'
+  };
+  const validB = {
+    userId: 'user-a',
+    deviceId: 'dev-ubuntu',
+    fromDate: '2026-12-20',
+    toDate: '2026-12-21',
+    fromAccount: 'unattributed',
+    toAccount: toAcct
+  };
+  const validCodex = {
+    userId: 'user-b',
+    deviceId: 'dev-codex',
+    fromDate: '2026-12-25',
+    toDate: '2026-12-26',
+    fromAccount: codexFrom,
+    toAccount: codexTo
+  };
+  const invalidRules = [
+    null,
+    'not-an-object',
+    { ...validA, userId: 'UserA' },
+    { ...validA, deviceId: ' leading-space' },
+    { ...validA, deviceId: '' },
+    { ...validA, fromDate: '2026-02-30', toDate: '2026-12-25' },
+    { ...validA, fromDate: '2026-12-26', toDate: '2026-12-25' },
+    { ...validA, fromAccount: 'agy_AAAA11112222' },
+    { ...validA, toAccount: 'unattributed' },
+    { ...validA, toAccount: fromAcct },
+    { ...validA, fromAccount: fromAcct, toAccount: codexTo },
+    { ...validA, fromAccount: codexFrom, toAccount: toAcct },
+    { ...validA, fromAccount: 'unattributed', toAccount: codexTo }
+  ];
+
+  const normalizedArr = normalizeAccountReattributionRules([validA, ...invalidRules, validB, validCodex]);
+  assert.equal(normalizedArr.length, 3);
+  assert.deepEqual(normalizedArr[0], {
+    userId: 'user-a',
+    deviceId: 'dev-ubuntu',
+    fromDate: '2026-12-25',
+    toDate: '2026-12-25',
+    fromAccount: fromAcct,
+    toAccount: toAcct
+  });
+  assert.equal(normalizeAccountReattributionRules({ rules: [validA] }).length, 1);
+  assert.equal(normalizeAccountReattributionRules({}).length, 0);
+  assert.equal(normalizeAccountReattributionRules(null).length, 0);
+
+  // 2. Live server ingest: missing file is ignored, then hot-reload without restart remaps exact date
+  const nowMs = Date.parse('2026-12-25T10:00:00Z');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-reattrib-test-'));
+  let app = await createApp({ users, dataDir: dir, clientReleaseDir: path.join(dir, 'client-release'), now: () => nowMs });
+  await app.start(0);
+  let restarted = null;
+  t.after(async () => {
+    if (restarted) {
+      await restarted.stop();
+      restarted = null;
+    }
+    if (app) {
+      await app.stop();
+      app = null;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const url = `http://127.0.0.1:${app.server.address().port}`;
+  const request = (route, user, body, method = body ? 'POST' : 'GET') => fetch(url + route, {
+    method,
+    headers: { ...(user ? { Authorization: `Bearer ${user.token}` } : {}), 'content-type': 'application/json' },
+    ...(body ? { body: JSON.stringify(body) } : {})
+  });
+  const rulesFile = path.join(dir, 'account-reattributions.json');
+
+  const makeUpload = (deviceId, dailyEntries) => ({
+    ...payload(deviceId, 5000),
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [fromAcct]: { hint: 'wr***01@example.com', lastSeen: '2026-12-25T10:00:00Z' },
+        [toAcct]: { hint: 'ok***02@example.com', lastSeen: '2026-12-25T10:00:00Z' }
+      },
+      daily: dailyEntries
+    }
+  });
+
+  // Initial upload before account-reattributions.json exists -> stored under fromAcct
+  assert.equal((await request('/api/ingest', users[0], makeUpload('dev-ubuntu', [
+    {
+      date: '2026-12-24',
+      accounts: {
+        [fromAcct]: {
+          tokens: 1000, cost: 0.01, messages: 2, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 100, unclassifiedTokens: 5,
+          perModel: { 'claude-opus-4-6': { tokens: 1000, cost: 0.01, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 100, unclassifiedTokens: 5 } }
+        }
+      }
+    },
+    {
+      date: '2026-12-25',
+      accounts: {
+        [fromAcct]: {
+          tokens: 2000, cost: 0.02, messages: 4, cacheReadTokens: 500, cacheWriteTokens: 100, outputTokens: 250, unclassifiedTokens: 10,
+          perModel: {
+            'claude-opus-4-6': { tokens: 1200, cost: 0.012, cacheReadTokens: 300, cacheWriteTokens: 60, outputTokens: 150, unclassifiedTokens: 6 },
+            'gemini-3-pro': { tokens: 800, cost: 0.008, cacheReadTokens: 200, cacheWriteTokens: 40, outputTokens: 100, unclassifiedTokens: 4 }
+          }
+        }
+      }
+    }
+  ]))).status, 200);
+
+  // Non-matching device (same user) and non-matching user (same deviceId) upload on 2026-12-25
+  assert.equal((await request('/api/ingest', users[0], makeUpload('dev-mac', [
+    {
+      date: '2026-12-25',
+      accounts: {
+        [fromAcct]: {
+          tokens: 777, cost: 0.0077, messages: 1, cacheReadTokens: 70, cacheWriteTokens: 0, outputTokens: 30, unclassifiedTokens: 0,
+          perModel: { 'claude-opus-4-6': { tokens: 777, cost: 0.0077, cacheReadTokens: 70, cacheWriteTokens: 0, outputTokens: 30, unclassifiedTokens: 0 } }
+        }
+      }
+    }
+  ]))).status, 200);
+  assert.equal((await request('/api/ingest', users[1], makeUpload('dev-ubuntu', [
+    {
+      date: '2026-12-25',
+      accounts: {
+        [fromAcct]: {
+          tokens: 888, cost: 0.0088, messages: 2, cacheReadTokens: 80, cacheWriteTokens: 0, outputTokens: 40, unclassifiedTokens: 0,
+          perModel: { 'claude-opus-4-6': { tokens: 888, cost: 0.0088, cacheReadTokens: 80, cacheWriteTokens: 0, outputTokens: 40, unclassifiedTokens: 0 } }
+        }
+      }
+    }
+  ]))).status, 200);
+
+  let devDaily = app.archive.readAccounts('user-a', 'daily', 'dev-ubuntu');
+  assert.deepEqual(devDaily[fromAcct].map((r) => [r.date, r.tokens]), [['2026-12-24', 1000], ['2026-12-25', 2000]]);
+  assert.equal(devDaily[toAcct], undefined);
+
+  // Write account-reattributions.json (NO server restart) -> next hourly upload hot-reloads & remaps 2026-12-25
+  fs.writeFileSync(rulesFile, JSON.stringify([validA], null, 2) + '\n', { mode: 0o600 });
+
+  assert.equal((await request('/api/ingest', users[0], makeUpload('dev-ubuntu', [
+    {
+      date: '2026-12-24',
+      accounts: {
+        [fromAcct]: {
+          tokens: 1000, cost: 0.01, messages: 2, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 100, unclassifiedTokens: 5,
+          perModel: { 'claude-opus-4-6': { tokens: 1000, cost: 0.01, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 100, unclassifiedTokens: 5 } }
+        }
+      }
+    },
+    {
+      date: '2026-12-25',
+      accounts: {
+        [fromAcct]: {
+          tokens: 2400, cost: 0.024, messages: 5, cacheReadTokens: 600, cacheWriteTokens: 120, outputTokens: 300, unclassifiedTokens: 12,
+          perModel: {
+            'claude-opus-4-6': { tokens: 1600, cost: 0.016, cacheReadTokens: 400, cacheWriteTokens: 80, outputTokens: 200, unclassifiedTokens: 8 },
+            'gemini-3-pro': { tokens: 800, cost: 0.008, cacheReadTokens: 200, cacheWriteTokens: 40, outputTokens: 100, unclassifiedTokens: 4 }
+          }
+        }
+      }
+    },
+    {
+      date: '2026-12-26',
+      accounts: {
+        [fromAcct]: {
+          tokens: 300, cost: 0.003, messages: 1, cacheReadTokens: 30, cacheWriteTokens: 0, outputTokens: 20, unclassifiedTokens: 0,
+          perModel: { 'claude-opus-4-6': { tokens: 300, cost: 0.003, cacheReadTokens: 30, cacheWriteTokens: 0, outputTokens: 20, unclassifiedTokens: 0 } }
+        }
+      }
+    }
+  ]))).status, 200);
+
+  // Re-upload non-matching device & user while rule is active -> must remain untouched!
+  assert.equal((await request('/api/ingest', users[0], makeUpload('dev-mac', [
+    {
+      date: '2026-12-25',
+      accounts: {
+        [fromAcct]: {
+          tokens: 777, cost: 0.0077, messages: 1, cacheReadTokens: 70, cacheWriteTokens: 0, outputTokens: 30, unclassifiedTokens: 0,
+          perModel: { 'claude-opus-4-6': { tokens: 777, cost: 0.0077, cacheReadTokens: 70, cacheWriteTokens: 0, outputTokens: 30, unclassifiedTokens: 0 } }
+        }
+      }
+    }
+  ]))).status, 200);
+  assert.equal((await request('/api/ingest', users[1], makeUpload('dev-ubuntu', [
+    {
+      date: '2026-12-25',
+      accounts: {
+        [fromAcct]: {
+          tokens: 888, cost: 0.0088, messages: 2, cacheReadTokens: 80, cacheWriteTokens: 0, outputTokens: 40, unclassifiedTokens: 0,
+          perModel: { 'claude-opus-4-6': { tokens: 888, cost: 0.0088, cacheReadTokens: 80, cacheWriteTokens: 0, outputTokens: 40, unclassifiedTokens: 0 } }
+        }
+      }
+    }
+  ]))).status, 200);
+
+  devDaily = app.archive.readAccounts('user-a', 'daily', 'dev-ubuntu');
+  const devMonthly = app.archive.readAccounts('user-a', 'monthly', 'dev-ubuntu');
+  // 2026-12-24 & 2026-12-26 stay under fromAcct; 2026-12-25 moved to toAcct
+  assert.deepEqual(devDaily[fromAcct].map((r) => [r.date, r.tokens]), [['2026-12-24', 1000], ['2026-12-26', 300]]);
+  assert.deepEqual(devDaily[toAcct].map((r) => [r.date, r.tokens]), [['2026-12-25', 2400]]);
+  // Monthly rollups recomputed for BOTH fromAcct (1000 + 300 = 1300) and toAcct (2400)
+  assert.equal(devMonthly[fromAcct][0].tokens, 1300);
+  assert.equal(devMonthly[toAcct][0].tokens, 2400);
+  // Non-matching device & user untouched
+  assert.deepEqual(app.archive.readAccounts('user-a', 'daily', 'dev-mac')[fromAcct].map((r) => [r.date, r.tokens]), [['2026-12-25', 777]]);
+  assert.equal(app.archive.readAccounts('user-a', 'daily', 'dev-mac')[toAcct], undefined);
+  assert.deepEqual(app.archive.readAccounts('user-b', 'daily', 'dev-ubuntu')[fromAcct].map((r) => [r.date, r.tokens]), [['2026-12-25', 888]]);
+  assert.equal(app.archive.readAccounts('user-b', 'daily', 'dev-ubuntu')[toAcct], undefined);
+
+  // 3. Mid-day switch after client update: BOTH fromAccount and toAccount arrive in the SAME dayEntry.accounts!
+  const midDayPayload = makeUpload('dev-ubuntu', [
+    {
+      date: '2026-12-24',
+      accounts: {
+        [fromAcct]: {
+          tokens: 1000, cost: 0.01, messages: 2, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 100, unclassifiedTokens: 5,
+          perModel: { 'claude-opus-4-6': { tokens: 1000, cost: 0.01, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 100, unclassifiedTokens: 5 } }
+        }
+      }
+    },
+    {
+      date: '2026-12-25',
+      accounts: {
+        [fromAcct]: {
+          tokens: 2400, cost: 0.024, messages: 5, cacheReadTokens: 600, cacheWriteTokens: 120, outputTokens: 300, unclassifiedTokens: 12,
+          perModel: {
+            'claude-opus-4-6': { tokens: 1600, cost: 0.016, cacheReadTokens: 400, cacheWriteTokens: 80, outputTokens: 200, unclassifiedTokens: 8 },
+            'gemini-3-pro': { tokens: 800, cost: 0.008, cacheReadTokens: 200, cacheWriteTokens: 40, outputTokens: 100, unclassifiedTokens: 4 }
+          }
+        },
+        [toAcct]: {
+          tokens: 1500, cost: 0.015, messages: 3, cacheReadTokens: 350, cacheWriteTokens: 75, outputTokens: 180, unclassifiedTokens: 7,
+          perModel: {
+            'claude-opus-4-6': { tokens: 1000, cost: 0.01, cacheReadTokens: 250, cacheWriteTokens: 50, outputTokens: 120, unclassifiedTokens: 5 },
+            'claude-sonnet-4-6': { tokens: 500, cost: 0.005, cacheReadTokens: 100, cacheWriteTokens: 25, outputTokens: 60, unclassifiedTokens: 2 }
+          }
+        }
+      }
+    },
+    {
+      date: '2026-12-26',
+      accounts: {
+        [fromAcct]: {
+          tokens: 300, cost: 0.003, messages: 1, cacheReadTokens: 30, cacheWriteTokens: 0, outputTokens: 20, unclassifiedTokens: 0,
+          perModel: { 'claude-opus-4-6': { tokens: 300, cost: 0.003, cacheReadTokens: 30, cacheWriteTokens: 0, outputTokens: 20, unclassifiedTokens: 0 } }
+        }
+      }
+    }
+  ]);
+
+  assert.equal((await request('/api/ingest', users[0], midDayPayload)).status, 200);
+  // Identical repeat upload must be a zero-write idempotent no-op (no double-counting!)
+  assert.equal(app.archive.captureAccounts('user-a', 'dev-ubuntu', midDayPayload.agyAccounts), false);
+
+  const mergedDay = app.archive.readAccounts('user-a', 'daily', 'dev-ubuntu')[toAcct].find((r) => r.date === '2026-12-25');
+  assert.ok(mergedDay);
+  assert.equal(mergedDay.tokens, 3900);
+  assert.ok(Math.abs(mergedDay.cost - 0.039) < 1e-9);
+  assert.equal(mergedDay.messages, 8);
+  assert.equal(mergedDay.cacheReadTokens, 950);
+  assert.equal(mergedDay.cacheWriteTokens, 195);
+  assert.equal(mergedDay.outputTokens, 480);
+  assert.equal(mergedDay.unclassifiedTokens, 19);
+  assert.equal(mergedDay.perModel['claude-opus-4-6'].tokens, 2600);
+  assert.ok(Math.abs(mergedDay.perModel['claude-opus-4-6'].cost - 0.026) < 1e-9);
+  assert.equal(mergedDay.perModel['claude-opus-4-6'].cacheReadTokens, 650);
+  assert.equal(mergedDay.perModel['claude-opus-4-6'].cacheWriteTokens, 130);
+  assert.equal(mergedDay.perModel['claude-opus-4-6'].outputTokens, 320);
+  assert.equal(mergedDay.perModel['claude-opus-4-6'].unclassifiedTokens, 13);
+  assert.equal(mergedDay.perModel['gemini-3-pro'].tokens, 800);
+  assert.equal(mergedDay.perModel['claude-sonnet-4-6'].tokens, 500);
+  assert.equal(app.archive.readAccounts('user-a', 'monthly', 'dev-ubuntu')[toAcct][0].tokens, 3900);
+
+  // Next hourly upload grows afternoon toAcct (1500 -> 2000) while morning fromAcct stays 2400 -> exact 4400, zero double-counting!
+  const laterPayload = structuredClone(midDayPayload);
+  laterPayload.agyAccounts.daily[1].accounts[toAcct].tokens = 2000;
+  laterPayload.agyAccounts.daily[1].accounts[toAcct].cost = 0.02;
+  laterPayload.agyAccounts.daily[1].accounts[toAcct].perModel['claude-sonnet-4-6'].tokens = 1000;
+  laterPayload.agyAccounts.daily[1].accounts[toAcct].perModel['claude-sonnet-4-6'].cost = 0.01;
+  assert.equal((await request('/api/ingest', users[0], laterPayload)).status, 200);
+  const laterDay = app.archive.readAccounts('user-a', 'daily', 'dev-ubuntu')[toAcct].find((r) => r.date === '2026-12-25');
+  assert.equal(laterDay.tokens, 4400);
+  assert.equal(laterDay.perModel['claude-sonnet-4-6'].tokens, 1000);
+  assert.equal(app.archive.readAccounts('user-a', 'daily', 'dev-ubuntu')[fromAcct].find((r) => r.date === '2026-12-25'), undefined);
+
+  // 4. { rules: [...] } wrapper format + malformed JSON safe fallback + persistence across restart
+  fs.writeFileSync(rulesFile, '{broken json', { mode: 0o600 });
+  assert.deepEqual(app.archive.getAccountReattributions(), []);
+
+  fs.writeFileSync(rulesFile, JSON.stringify({ rules: [validA] }, null, 2) + '\n', { mode: 0o600 });
+  await app.stop();
+  app = null;
+
+  restarted = await createApp({
+    users,
+    dataDir: dir,
+    clientReleaseDir: path.join(dir, 'client-release'),
+    now: () => nowMs
+  });
+  await restarted.start(0);
+  const baseUrl = `http://127.0.0.1:${restarted.server.address().port}`;
+  const postRestartRes = await fetch(baseUrl + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(laterPayload)
+  });
+  assert.equal(postRestartRes.status, 200);
+  const pubStats = await (await fetch(baseUrl + '/api/public/stats')).json();
+  assert.deepEqual(pubStats.history['user-a'].accounts.daily[toAcct].map((r) => [r.date, r.tokens]), [['2026-12-25', 4400]]);
+  // user-a's 2026-12-25 fromAcct should contain ONLY dev-mac (777), NOT dev-ubuntu!
+  assert.equal(pubStats.history['user-a'].accounts.daily[fromAcct].find((r) => r.date === '2026-12-25').tokens, 777);
+});
+
+test('deploy/backfill-unattributed.js --from-account: list, dry-run, atomic apply with merge, dual monthly rollups, validation, and live override protection', async (t) => {
+  const { spawnSync } = require('node:child_process');
+  const { DatabaseSync } = require('node:sqlite');
+
+  const scriptPath = path.resolve(__dirname, '../deploy/backfill-unattributed.js');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'token-reattrib-cli-test-'));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const dataDir = path.join(tempRoot, 'data');
+  const configDir = path.join(tempRoot, 'config');
+  const backupsDir = path.join(tempRoot, 'backups');
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(configDir, 'users.json'), JSON.stringify({ users }, null, 2) + '\n', { mode: 0o600 });
+
+  const wrongAcct = 'agy_666611112222';
+  const rightAcct = 'agy_444433332222';
+  const codexAcct = 'codex_777711112222';
+  const nowMs = Date.parse('2026-12-25T10:00:00Z');
+  const runCli = (args) => spawnSync(process.execPath, [scriptPath, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, TZ: 'Asia/Shanghai' }
+  });
+
+  const seedApp = await createApp({
+    users,
+    dataDir,
+    clientReleaseDir: path.join(tempRoot, 'client-release'),
+    now: () => nowMs
+  });
+  await seedApp.start(0);
+  const seedUrl = `http://127.0.0.1:${seedApp.server.address().port}`;
+
+  const seedPayload = {
+    ...payload('dev-ubuntu', 9000),
+    displayName: 'Ubuntu Dev',
+    agyAccounts: {
+      version: 1,
+      accounts: {
+        [wrongAcct]: { hint: 'wr***01@example.com', lastSeen: '2026-12-25T09:00:00Z' },
+        [rightAcct]: { hint: 'ok***02@example.com', lastSeen: '2026-12-25T09:00:00Z' },
+        [codexAcct]: { hint: 'cx***03@example.com', lastSeen: '2026-12-25T09:00:00Z' }
+      },
+      daily: [
+        {
+          date: '2026-12-24',
+          accounts: {
+            [wrongAcct]: {
+              tokens: 1200, cost: 0.012, messages: 2, cacheReadTokens: 200, cacheWriteTokens: 20, outputTokens: 80, unclassifiedTokens: 0,
+              perModel: { 'claude-opus-4-6': { tokens: 1200, cost: 0.012, cacheReadTokens: 200, cacheWriteTokens: 20, outputTokens: 80, unclassifiedTokens: 0 } }
+            },
+            [codexAcct]: {
+              tokens: 400, cost: 0.004, messages: 1, cacheReadTokens: 50, cacheWriteTokens: 0, outputTokens: 50, unclassifiedTokens: 0,
+              perModel: { 'gpt-5.4': { tokens: 400, cost: 0.004, cacheReadTokens: 50, cacheWriteTokens: 0, outputTokens: 50, unclassifiedTokens: 0 } }
+            }
+          }
+        },
+        {
+          date: '2026-12-25',
+          accounts: {
+            [wrongAcct]: {
+              tokens: 3000, cost: 0.03, messages: 5, cacheReadTokens: 600, cacheWriteTokens: 100, outputTokens: 300, unclassifiedTokens: 15,
+              perModel: {
+                'claude-opus-4-6': { tokens: 2000, cost: 0.02, cacheReadTokens: 400, cacheWriteTokens: 70, outputTokens: 200, unclassifiedTokens: 10 },
+                'gemini-3-pro': { tokens: 1000, cost: 0.01, cacheReadTokens: 200, cacheWriteTokens: 30, outputTokens: 100, unclassifiedTokens: 5 }
+              }
+            },
+            [rightAcct]: {
+              tokens: 500, cost: 0.005, messages: 1, cacheReadTokens: 100, cacheWriteTokens: 10, outputTokens: 50, unclassifiedTokens: 5,
+              perModel: {
+                'claude-opus-4-6': { tokens: 500, cost: 0.005, cacheReadTokens: 100, cacheWriteTokens: 10, outputTokens: 50, unclassifiedTokens: 5 }
+              }
+            }
+          }
+        }
+      ]
+    }
+  };
+  const seedRes = await fetch(seedUrl + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(seedPayload)
+  });
+  assert.equal(seedRes.status, 200);
+  await seedApp.stop();
+
+  const dbPath = path.join(dataDir, 'history.sqlite');
+  const dumpAccountHistory = (sqliteFile) => {
+    const db = new DatabaseSync(sqliteFile, { readOnly: true });
+    try {
+      return db.prepare(
+        'SELECT user_id, device_id, account_key, kind, bucket, payload FROM account_history ORDER BY user_id, device_id, account_key, kind, bucket'
+      ).all().map((r) => ({ ...r, parsed: JSON.parse(r.payload) }));
+    } finally {
+      db.close();
+    }
+  };
+  const beforeRows = dumpAccountHistory(dbPath);
+
+  // 1. --list --from-account agy_... inspects source rows and flags peer rightAcct on 2026-12-25
+  const listRes = runCli(['--list', '--from-account', wrongAcct, '--user', 'user-a', '--data-dir', dataDir, '--json']);
+  assert.equal(listRes.status, 0, listRes.stderr);
+  const listJson = JSON.parse(listRes.stdout);
+  assert.equal(listJson.filters.fromAccount, wrongAcct);
+  assert.equal(listJson.totalRows, 2);
+  assert.deepEqual(listJson.groups[0].rows.find((r) => r.date === '2026-12-25').existingAgyAccounts, [rightAcct]);
+
+  // --list --from-account codex_... human output uses codex provider label
+  const listCodexHuman = runCli(['--list', '--from-account', codexAcct, '--user', 'user-a', '--data-dir', dataDir]);
+  assert.equal(listCodexHuman.status, 0, listCodexHuman.stderr);
+  assert.match(listCodexHuman.stdout, /known codex accounts on device:/);
+
+  // 2. Dry-run for 2026-12-25 only: previews boundary merge with zero DB mutations
+  const baseArgs = [
+    '--user', 'user-a', '--device', 'dev-ubuntu',
+    '--from-account', wrongAcct, '--account', rightAcct,
+    '--from', '2026-12-25', '--to', '2026-12-25',
+    '--data-dir', dataDir
+  ];
+  const dryRes = runCli([...baseArgs, '--json']);
+  assert.equal(dryRes.status, 0, dryRes.stderr);
+  const dryJson = JSON.parse(dryRes.stdout);
+  assert.equal(dryJson.mode, 'dry-run');
+  assert.equal(dryJson.fromAccount, wrongAcct);
+  assert.equal(dryJson.account, rightAcct);
+  assert.equal(dryJson.matchedRows, 1);
+  assert.equal(dryJson.boundaryMergeCount, 1);
+  assert.equal(dryJson.dates[0].mergedTokens, 3500);
+  assert.equal(fs.existsSync(backupsDir), false);
+  assert.deepEqual(dumpAccountHistory(dbPath), beforeRows);
+
+  // 3. --apply for 2026-12-25: merges into rightAcct, deletes wrongAcct 12/25, recomputes BOTH monthly rollups, creates 0600 backup
+  const applyRes = runCli([...baseArgs, '--apply', '--json']);
+  assert.equal(applyRes.status, 0, applyRes.stderr);
+  const applyJson = JSON.parse(applyRes.stdout);
+  assert.equal(applyJson.applied, true);
+  assert.equal(applyJson.fromAccount, wrongAcct);
+  assert.equal(applyJson.account, rightAcct);
+  assert.ok(applyJson.backupPath && fs.existsSync(applyJson.backupPath));
+  assert.equal(fs.statSync(applyJson.backupPath).mode & 0o777, 0o600);
+  assert.equal(applyJson.monthlyRollups.length, 1);
+  assert.equal(applyJson.monthlyRollups[0].source.action, 'recomputed');
+  assert.equal(applyJson.monthlyRollups[0].source.tokens, 1200);
+  assert.equal(applyJson.monthlyRollups[0].target.action, 'recomputed');
+  assert.equal(applyJson.monthlyRollups[0].target.tokens, 3500);
+
+  const after1 = dumpAccountHistory(dbPath);
+  const find1 = (acct, kind, bucket) => after1.find(
+    (r) => r.user_id === 'user-a' && r.device_id === 'dev-ubuntu' && r.account_key === acct && r.kind === kind && r.bucket === bucket
+  )?.parsed;
+  assert.equal(find1(wrongAcct, 'daily', '2026-12-25'), undefined);
+  assert.equal(find1(wrongAcct, 'daily', '2026-12-24').tokens, 1200);
+  assert.equal(find1(wrongAcct, 'monthly', '2026-12').tokens, 1200);
+  const merged25 = find1(rightAcct, 'daily', '2026-12-25');
+  assert.equal(merged25.tokens, 3500);
+  assert.ok(Math.abs(merged25.cost - 0.035) < 1e-9);
+  assert.equal(merged25.messages, 6);
+  assert.equal(merged25.cacheReadTokens, 700);
+  assert.equal(merged25.cacheWriteTokens, 110);
+  assert.equal(merged25.outputTokens, 350);
+  assert.equal(merged25.unclassifiedTokens, 20);
+  assert.equal(merged25.perModel['claude-opus-4-6'].tokens, 2500);
+  assert.equal(merged25.perModel['gemini-3-pro'].tokens, 1000);
+  assert.equal(find1(rightAcct, 'monthly', '2026-12').tokens, 3500);
+
+  // 4. Migrating the remaining 2026-12-24 day deletes wrongAcct's 2026-12 monthly row completely
+  const apply24Res = runCli([
+    '--user', 'user-a', '--device', 'dev-ubuntu',
+    '--from-account', wrongAcct, '--account', rightAcct,
+    '--from', '2026-12-24', '--to', '2026-12-24',
+    '--apply', '--no-backup', '--data-dir', dataDir, '--json'
+  ]);
+  assert.equal(apply24Res.status, 0, apply24Res.stderr);
+  const apply24Json = JSON.parse(apply24Res.stdout);
+  assert.equal(apply24Json.monthlyRollups[0].source.action, 'deleted');
+  assert.equal(apply24Json.monthlyRollups[0].target.tokens, 4700);
+  const after2 = dumpAccountHistory(dbPath);
+  const find2 = (acct, kind, bucket) => after2.find(
+    (r) => r.user_id === 'user-a' && r.device_id === 'dev-ubuntu' && r.account_key === acct && r.kind === kind && r.bucket === bucket
+  )?.parsed;
+  assert.equal(find2(wrongAcct, 'monthly', '2026-12'), undefined);
+  assert.equal(find2(rightAcct, 'monthly', '2026-12').tokens, 4700);
+
+  // 5. Validation checks for --from-account
+  const badArgs = [
+    ['--user', 'user-a', '--device', 'dev-ubuntu', '--from-account', rightAcct, '--account', rightAcct, '--from', '2026-12-25', '--to', '2026-12-25', '--data-dir', dataDir],
+    ['--user', 'user-a', '--device', 'dev-ubuntu', '--from-account', wrongAcct, '--account', 'codex_112233445566', '--from', '2026-12-25', '--to', '2026-12-25', '--data-dir', dataDir],
+    ['--user', 'user-a', '--device', 'dev-ubuntu', '--from-account', 'agy_BADHEX123456', '--account', rightAcct, '--from', '2026-12-25', '--to', '2026-12-25', '--data-dir', dataDir]
+  ];
+  for (const args of badArgs) {
+    const res = runCli(args);
+    assert.notEqual(res.status, 0, `expected non-zero exit for ${args.join(' ')}`);
+    assert.match(res.stderr, /Error:/);
+  }
+
+  // 6. End-to-end protection: place account-reattributions.json in dataDir, restart server,
+  //    and send subsequent hourly upload still tagging 2026-12-25 under wrongAcct -> rightAcct stays protected!
+  fs.writeFileSync(path.join(dataDir, 'account-reattributions.json'), JSON.stringify([
+    {
+      userId: 'user-a',
+      deviceId: 'dev-ubuntu',
+      fromDate: '2026-12-25',
+      toDate: '2026-12-25',
+      fromAccount: wrongAcct,
+      toAccount: rightAcct
+    }
+  ], null, 2) + '\n', { mode: 0o600 });
+
+  const liveApp = await createApp({
+    users,
+    dataDir,
+    clientReleaseDir: path.join(tempRoot, 'client-release'),
+    now: () => nowMs
+  });
+  await liveApp.start(0);
+  t.after(() => liveApp.stop());
+  const liveUrl = `http://127.0.0.1:${liveApp.server.address().port}`;
+
+  const hourlyRes = await fetch(liveUrl + '/api/ingest', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${users[0].token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      ...payload('dev-ubuntu', 9500),
+      agyAccounts: {
+        version: 1,
+        accounts: { [wrongAcct]: { hint: 'wr***01@example.com', lastSeen: '2026-12-25T11:00:00Z' } },
+        daily: [{
+          date: '2026-12-25',
+          accounts: {
+            [wrongAcct]: {
+              tokens: 4000, cost: 0.04, messages: 7, cacheReadTokens: 800, cacheWriteTokens: 120, outputTokens: 400, unclassifiedTokens: 20,
+              perModel: { 'claude-opus-4-6': { tokens: 4000, cost: 0.04, cacheReadTokens: 800, cacheWriteTokens: 120, outputTokens: 400, unclassifiedTokens: 20 } }
+            }
+          }
+        }]
+      }
+    })
+  });
+  assert.equal(hourlyRes.status, 200);
+
+  const liveDaily = liveApp.archive.readAccounts('user-a', 'daily', 'dev-ubuntu');
+  assert.equal(liveDaily[wrongAcct], undefined);
+  assert.deepEqual(liveDaily[rightAcct].map((r) => [r.date, r.tokens]), [
+    ['2026-12-24', 1200],
+    ['2026-12-25', 4000]
+  ]);
+  assert.equal(liveApp.archive.readAccounts('user-a', 'monthly', 'dev-ubuntu')[rightAcct][0].tokens, 5200);
 });

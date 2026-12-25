@@ -1,21 +1,92 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const {
   historyRow,
   accountHistoryRow,
+  ACCOUNT_KEY_RE,
   STORED_ACCOUNT_KEY_RE,
   QUOTA_ACCOUNT_KEY_RE,
   QUOTA_PROVIDERS,
   QUOTA_WINDOW_KINDS,
   QUOTA_SOURCES,
   QUOTA_POOL_RE,
+  providerForAccountKey,
   number,
   cleanLabel,
   isUltraPlanDowngrade,
   isMidCycleQuotaDrop,
   mergeQuotaPoints
 } = require('./public-data');
+
+const USER_ID_RE = /^[a-z0-9-]{1,40}$/;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_REATTRIBUTIONS_BYTES = 1024 * 1024;
+const EMPTY_REATTRIBUTION_RULES = Object.freeze([]);
+
+function isValidIsoDate(value) {
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function isValidDeviceId(value) {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= 128
+    && value.trim() === value
+    && !/[\x00-\x1f\x7f]/.test(value);
+}
+
+function normalizeAccountReattributionRule(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.userId !== 'string' || !USER_ID_RE.test(raw.userId)) return null;
+  if (!isValidDeviceId(raw.deviceId)) return null;
+  if (!isValidIsoDate(raw.fromDate) || !isValidIsoDate(raw.toDate)) return null;
+  if (raw.fromDate > raw.toDate) return null;
+  if (typeof raw.fromAccount !== 'string' || !STORED_ACCOUNT_KEY_RE.test(raw.fromAccount)) return null;
+  if (typeof raw.toAccount !== 'string' || !ACCOUNT_KEY_RE.test(raw.toAccount)) return null;
+  if (raw.fromAccount === raw.toAccount) return null;
+  if (providerForAccountKey(raw.fromAccount) !== providerForAccountKey(raw.toAccount)) return null;
+  return Object.freeze({
+    userId: raw.userId,
+    deviceId: raw.deviceId,
+    fromDate: raw.fromDate,
+    toDate: raw.toDate,
+    fromAccount: raw.fromAccount,
+    toAccount: raw.toAccount
+  });
+}
+
+function normalizeAccountReattributionRules(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.rules) ? raw.rules : null);
+  if (!list || list.length === 0) return EMPTY_REATTRIBUTION_RULES;
+  const out = [];
+  for (const item of list) {
+    const rule = normalizeAccountReattributionRule(item);
+    if (rule) out.push(rule);
+  }
+  return out.length > 0 ? Object.freeze(out) : EMPTY_REATTRIBUTION_RULES;
+}
+
+function resolveAccountReattribution(rules, userId, deviceId, date, accountKey) {
+  if (!Array.isArray(rules) || rules.length === 0) return accountKey;
+  for (const rule of rules) {
+    if (rule.userId === userId
+      && rule.deviceId === deviceId
+      && date >= rule.fromDate
+      && date <= rule.toDate
+      && rule.fromAccount === accountKey) {
+      return rule.toAccount;
+    }
+  }
+  return accountKey;
+}
 
 const QUOTA_RETENTION_SEC = 60 * 86400;
 const QUOTA_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -212,7 +283,7 @@ function mergeAccountRows(rows, key) {
 }
 
 class HistoryArchive {
-  constructor(filename) {
+  constructor(filename, options = {}) {
     this.db = new DatabaseSync(filename);
     this.db.exec(`PRAGMA journal_mode=WAL;
       PRAGMA synchronous=NORMAL;
@@ -351,6 +422,57 @@ class HistoryArchive {
     this.stmtDeleteQuotaWindow = this.db.prepare(`DELETE FROM quota_windows
       WHERE provider = ? AND account_key = ? AND pool = ? AND window_kind = ? AND window_key = ?`);
     this._lastQuotaPruneMs = -Infinity;
+    this._reattributionsFile = options.reattributionsFile !== undefined
+      ? options.reattributionsFile
+      : (typeof filename === 'string' && filename && filename !== ':memory:'
+        ? path.join(path.dirname(filename), 'account-reattributions.json')
+        : null);
+    this._staticReattributions = options.accountReattributions !== undefined
+      ? normalizeAccountReattributionRules(options.accountReattributions)
+      : null;
+    this._cachedReattributions = { statKey: null, rules: EMPTY_REATTRIBUTION_RULES };
+  }
+
+  setAccountReattributions(rules) {
+    this._staticReattributions = rules == null ? null : normalizeAccountReattributionRules(rules);
+    return this._staticReattributions;
+  }
+
+  getAccountReattributions() {
+    if (this._staticReattributions !== null) {
+      return this._staticReattributions;
+    }
+    if (!this._reattributionsFile) {
+      return EMPTY_REATTRIBUTION_RULES;
+    }
+    let stat;
+    try {
+      stat = fs.statSync(this._reattributionsFile, { bigint: true });
+    } catch {
+      if (this._cachedReattributions.statKey !== null || this._cachedReattributions.rules.length > 0) {
+        this._cachedReattributions = { statKey: null, rules: EMPTY_REATTRIBUTION_RULES };
+      }
+      return EMPTY_REATTRIBUTION_RULES;
+    }
+    if (!stat.isFile() || stat.size > BigInt(MAX_REATTRIBUTIONS_BYTES)) {
+      this._cachedReattributions = { statKey: null, rules: EMPTY_REATTRIBUTION_RULES };
+      return EMPTY_REATTRIBUTION_RULES;
+    }
+    const statKey = `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    if (statKey === this._cachedReattributions.statKey) {
+      return this._cachedReattributions.rules;
+    }
+    let rules = EMPTY_REATTRIBUTION_RULES;
+    try {
+      const text = fs.readFileSync(this._reattributionsFile, 'utf8');
+      if (text.trim()) {
+        rules = normalizeAccountReattributionRules(JSON.parse(text));
+      }
+    } catch {
+      rules = EMPTY_REATTRIBUTION_RULES;
+    }
+    this._cachedReattributions = { statKey, rules };
+    return rules;
   }
 
   reserveUpload(day, bytes, limit) {
@@ -508,8 +630,11 @@ class HistoryArchive {
     }
   }
 
-  captureAccounts(userId, deviceId, agyAccounts) {
+  captureAccounts(userId, deviceId, agyAccounts, options = {}) {
     if (!agyAccounts || typeof agyAccounts !== 'object' || !Array.isArray(agyAccounts.daily)) return false;
+    const rules = options && options.reattributions !== undefined
+      ? normalizeAccountReattributionRules(options.reattributions)
+      : this.getAccountReattributions();
     const touchedAccountMonths = new Set();
     let wrote = false;
     this.db.exec('BEGIN');
@@ -519,13 +644,34 @@ class HistoryArchive {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !dayEntry?.accounts || typeof dayEntry.accounts !== 'object') continue;
         const month = date.slice(0, 7);
         const incomingKeys = new Set();
+        const targetBuckets = new Map();
         for (const [rawKey, stats] of Object.entries(dayEntry.accounts)) {
-          const accountKey = String(rawKey || '').trim().toLowerCase();
-          if (!STORED_ACCOUNT_KEY_RE.test(accountKey)) continue;
+          const sourceKey = String(rawKey || '').trim().toLowerCase();
+          if (!STORED_ACCOUNT_KEY_RE.test(sourceKey)) continue;
           const row = accountHistoryRow({ ...stats, date }, 'date');
           if (!row) continue;
+          const targetKey = rules.length > 0
+            ? resolveAccountReattribution(rules, userId, deviceId, date, sourceKey)
+            : sourceKey;
+          let bucket = targetBuckets.get(targetKey);
+          if (!bucket) {
+            bucket = { native: null, remapped: [] };
+            targetBuckets.set(targetKey, bucket);
+          }
+          if (targetKey === sourceKey) {
+            bucket.native = bucket.native ? mergeAccountRows([bucket.native, row], 'date')[0] : row;
+          } else {
+            bucket.remapped.push(row);
+          }
+        }
+        for (const [accountKey, bucket] of targetBuckets.entries()) {
+          const rows = [];
+          if (bucket.native) rows.push(bucket.native);
+          if (bucket.remapped.length > 0) rows.push(...bucket.remapped);
+          if (rows.length === 0) continue;
+          const finalRow = rows.length === 1 ? rows[0] : mergeAccountRows(rows, 'date')[0];
           incomingKeys.add(accountKey);
-          const info = this.upsertAccount.run(userId, deviceId, accountKey, 'daily', date, JSON.stringify(row));
+          const info = this.upsertAccount.run(userId, deviceId, accountKey, 'daily', date, JSON.stringify(finalRow));
           if (info.changes > 0) {
             touchedAccountMonths.add(`${accountKey}\u0000${month}`);
             wrote = true;
@@ -1055,4 +1201,10 @@ class HistoryArchive {
   }
 }
 
-module.exports = { HistoryArchive, mergeAccountRows };
+module.exports = {
+  HistoryArchive,
+  mergeAccountRows,
+  normalizeAccountReattributionRule,
+  normalizeAccountReattributionRules,
+  resolveAccountReattribution
+};
