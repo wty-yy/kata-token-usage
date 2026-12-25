@@ -1830,3 +1830,321 @@ test('3-tier resilient proxy fallback, cross-platform auto-discovery, and route 
  await assert.rejects(() => f3('https://cloudcode-pa.googleapis.com/v1', { signal: ac.signal }), /abort/i);
  assert.equal(d3, 1); assert.equal(disc3, 0);
 });
+
+test('mid-cycle quota reset: predicate, segment-aware normalizePoints, and hashWindowEntry invalidation', () => {
+ assert.equal(qw.MID_CYCLE_DROP_MIN_TENTHS, 50);
+ assert.equal(qw.MID_CYCLE_ZERO_DROP_MIN_PREV, 20);
+ assert.equal(qw.isMidCycleQuotaDrop(561, 0), true);
+ assert.equal(qw.isMidCycleQuotaDrop(808, 120), true);
+ assert.equal(qw.isMidCycleQuotaDrop(35, 0), true);
+ assert.equal(qw.isMidCycleQuotaDrop(20, 0), true);
+ assert.equal(qw.isMidCycleQuotaDrop(561, 511), true);
+ assert.equal(qw.isMidCycleQuotaDrop(19, 0), false);
+ assert.equal(qw.isMidCycleQuotaDrop(561, 558), false);
+ assert.equal(qw.isMidCycleQuotaDrop(561, 512), false);
+ assert.equal(qw.isMidCycleQuotaDrop(500, 500), false);
+ assert.equal(qw.isMidCycleQuotaDrop(500, 550), false);
+ assert.equal(qw.isMidCycleQuotaDrop(NaN, 0), false);
+ assert.equal(qw.isMidCycleQuotaDrop(500, null), false);
+
+ const rawDrop = [[60, 200], [120, 561], [180, 561], [240, 0], [300, 150], [360, 145], [420, 300]];
+ const monoOnly = qw.normalizePoints(rawDrop, 10080, 36);
+ assert.equal(monoOnly.at(-1)[1], 561, 'null refillDtMin keeps legacy monotonic envelope');
+ const split = qw.normalizePoints(rawDrop, 10080, 36, 240);
+ assert.deepEqual(split, [[60, 200], [120, 561], [180, 561], [240, 0], [300, 150], [360, 150], [420, 300]]);
+
+ const denseSplit = [];
+ for (let m = 0; m < 5040; m += 120) denseSplit.push([m, Math.min(808, Math.round((m / 5000) * 808))]);
+ denseSplit.push([5000, 808]);
+ for (let m = 5040; m <= 9960; m += 120) denseSplit.push([m, Math.round(((m - 5040) / 4920) * 320)]);
+ const thinned = qw.normalizePoints(denseSplit, 10080, 36, 5040);
+ assert.ok(thinned.length <= 36, `expected <= 36 pts, got ${thinned.length}`);
+ assert.deepEqual(thinned[0], [0, 0]);
+ assert.deepEqual(thinned.at(-1), [9960, 320]);
+ const preIdx = thinned.findIndex(([dt, u]) => dt === 5000 && u === 808);
+ const postIdx = thinned.findIndex(([dt, u]) => dt === 5040 && u === 0);
+ assert.ok(preIdx >= 0 && postIdx === preIdx + 1, `drop corner must survive thinning: ${JSON.stringify(thinned)}`);
+
+ const baseWin = {
+  provider: 'antigravity', accountKey: qw.agyAccountKey('hash.check@example.com'),
+  pool: 'gemini', poolLabel: 'Gemini', kind: '7d', windowMin: 10080,
+  startSec: 1797000000, resetSec: 1797604800, plan: 'Google AI Ultra',
+  source: 'oauth', observedAtSec: 1797300000, pts: [[500, 0]], tokens: 0, cost: 0, messages: 0
+ };
+ assert.equal(qw.hashWindowEntry(baseWin, 'ha***ck@example.com'), qw.hashWindowEntry({ ...baseWin, refillAtSec: 0 }, 'ha***ck@example.com'));
+ assert.notEqual(
+  qw.hashWindowEntry(baseWin, 'ha***ck@example.com'),
+  qw.hashWindowEntry({ ...baseWin, refillAtSec: 1797300000 }, 'ha***ck@example.com')
+ );
+});
+
+test('AGY mid-cycle quota reset: 561->0, 808->120, 35->0, post-reset climb, 2nd reset, jitter/stale/RPC<5m/log429 guards, and disk round-trip', async (t) => {
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-agy-refill-')));
+ const stateDir = path.join(home, 'state');
+ const oauthDir = path.join(home, '.gemini', 'antigravity-cli');
+ const logDir = path.join(oauthDir, 'log');
+ fs.mkdirSync(logDir, { recursive: true });
+ t.after(() => {
+  qw.resetMemoryCaches(stateDir);
+  agy.resetMemoryCaches(stateDir);
+  fs.rmSync(home, { recursive: true, force: true });
+ });
+
+ const email = 'reset.user@gmail.com';
+ const acctKey = qw.agyAccountKey(email);
+ fs.writeFileSync(path.join(oauthDir, 'antigravity-oauth-token'), JSON.stringify({
+  token: { access_token: 'tok-a', refresh_token: 'tok-r', expiry: '2026-12-30T00:00:00Z' },
+  id_token_email: email
+ }));
+
+ const env = makeIsolatedEnv(home);
+ const reset7dSec = Math.floor(Date.UTC(2026, 11, 29, 0, 0, 0) / 1000);
+ const start7dSec = reset7dSec - 10080 * 60;
+ const t1 = start7dSec + 60 * 60;
+ const t2 = start7dSec + 120 * 60;
+ const t3 = start7dSec + 180 * 60;
+ const t4 = start7dSec + 240 * 60;
+ const t5 = start7dSec + 300 * 60;
+ const t6 = start7dSec + 360 * 60;
+ const t7 = start7dSec + 420 * 60;
+ const t8 = start7dSec + 480 * 60;
+ const resetIso = new Date(reset7dSec * 1000).toISOString();
+
+ let remGem = 1 - 0.561;
+ let remClaude = 1 - 0.808;
+ let remArgon = 1 - 0.035;
+ let oauthEnabled = true;
+ let rpcSnap = null;
+ const oauthMod = {
+  _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
+  async fetchRemoteSnapshot(account) {
+   if (!oauthEnabled) throw new Error('offline');
+   return {
+    accountEmail: account.accountEmail,
+    accountPlan: 'Google AI Ultra 20x',
+    windows: [
+     { kind: 'weekly', name: 'Gemini weekly', remainingFraction: remGem, resetTime: resetIso },
+     { kind: 'weekly', name: 'Claude/GPT weekly', remainingFraction: remClaude, resetTime: resetIso },
+     { kind: 'weekly', name: 'Gemini 4 Argon weekly', remainingFraction: remArgon, resetTime: resetIso }
+    ]
+   };
+  }
+ };
+ const probeMod = { async probe() { return rpcSnap; } };
+ const runTick = (sec, acked, collect) => qw.collectQuotaWindowsPayload({
+  homeDir: home, stateDir, env, platform: 'linux', timeZone: 'Asia/Shanghai',
+  nowMs: sec * 1000, oauthMod, probeMod, quiet: true,
+  ackedWindowHashes: acked, collectWindowHashes: collect
+ });
+
+ const h1 = new Map();
+ const p1 = await runTick(t1, null, h1);
+ const findPool = (p, pool) => p.windows.find((w) => w.accountKey === acctKey && w.pool === pool && w.kind === '7d');
+ assert.equal(findPool(p1, 'gemini').pts.at(-1)[1], 561);
+ assert.equal(Object.hasOwn(findPool(p1, 'gemini'), 'refillAtSec'), false);
+ assert.equal(findPool(p1, 'claude_gpt').pts.at(-1)[1], 808);
+ assert.equal(findPool(p1, 'gemini_argon').pts.at(-1)[1], 35);
+
+ // Small jitter (561 -> 558) must NOT trigger mid-cycle reset and must preserve idle heartbeat
+ remGem = 1 - 0.558;
+ assert.equal(await runTick(t2, h1, new Map()), null);
+
+ // Stale older-timestamp OAuth (same minute, 20s older: t1 - 20) dropping to 0% must be ignored
+ remGem = 1.0;
+ assert.equal(await runTick(t1 - 20, h1, new Map()), null);
+
+ // Lower-prio RPC within 5 minutes (t1 + 120) dropping to 0% must be ignored
+ oauthEnabled = false;
+ rpcSnap = {
+  accountEmail: email, accountPlan: 'Google AI Ultra 20x',
+  windows: [{ kind: 'weekly', name: 'Gemini weekly', remainingFraction: 1.0, resetTime: resetIso }]
+ };
+ assert.equal(await runTick(t1 + 120, h1, new Map()), null);
+
+ // Genuine Christmas mid-cycle resets via OAuth: 561->0, 808->120, 35->0
+ oauthEnabled = true;
+ rpcSnap = null;
+ remGem = 1.0;
+ remClaude = 1 - 0.120;
+ remArgon = 1.0;
+ const h3 = new Map(h1);
+ const p3 = await runTick(t3, h1, h3);
+ assert.ok(p3, 'mid-cycle reset must invalidate ackedWindowHashes and emit delta immediately');
+ const gem3 = findPool(p3, 'gemini');
+ const cl3 = findPool(p3, 'claude_gpt');
+ const arg3 = findPool(p3, 'gemini_argon');
+ assert.equal(gem3.refillAtSec, t3);
+ assert.equal(gem3.observedAtSec, t3);
+ assert.deepEqual(gem3.pts, [[60, 561], [120, 561], [180, 0]], 'pendingFlatDtMin flushed before sharp drop');
+ assert.equal(cl3.refillAtSec, t3);
+ assert.equal(cl3.pts.at(-1)[1], 120);
+ assert.equal(arg3.refillAtSec, t3);
+ assert.equal(arg3.pts.at(-1)[1], 0);
+
+ // Idle tick at 0% after refill preserves heartbeat
+ assert.equal(await runTick(t3 + 1800, h3, new Map()), null);
+
+ // Post-reset monotonic climb: 0 -> 150 -> 300 without jumping back to 561
+ remGem = 1 - 0.150;
+ const h4 = new Map(h3);
+ const p4 = await runTick(t4, h3, h4);
+ const gem4 = findPool(p4, 'gemini');
+ assert.equal(gem4.refillAtSec, t3);
+ assert.deepEqual(gem4.pts, [[60, 561], [120, 561], [180, 0], [210, 0], [240, 150]]);
+
+ remGem = 1 - 0.300;
+ const h5 = new Map(h4);
+ const p5 = await runTick(t5, h4, h5);
+ const gem5 = findPool(p5, 'gemini');
+ assert.equal(gem5.refillAtSec, t3);
+ assert.deepEqual(gem5.pts, [[60, 561], [120, 561], [180, 0], [210, 0], [240, 150], [300, 300]]);
+
+ // Disk state round-trip preserves refillAtSec and post-reset segment
+ qw.resetMemoryCaches(stateDir);
+ const reloaded = await qw.collectAgyQuotaWindows({
+  homeDir: home, stateDir, env, platform: 'linux', timeZone: 'Asia/Shanghai',
+  nowMs: t5 * 1000, skipLiveProbes: true
+ });
+ const reloadedGem = findPool(reloaded, 'gemini');
+ assert.equal(reloadedGem.refillAtSec, t3);
+ assert.deepEqual(reloadedGem.pts, [[60, 561], [120, 561], [180, 0], [210, 0], [240, 150], [300, 300]]);
+
+ // 2nd reset in same window (300 -> 0) via >=5m RPC advances refillAtSec
+ oauthEnabled = false;
+ rpcSnap = {
+  accountEmail: email, accountPlan: 'Google AI Ultra 20x',
+  windows: [{ kind: 'weekly', name: 'Gemini weekly', remainingFraction: 1.0, resetTime: resetIso }]
+ };
+ const h6 = new Map(h5);
+ const p6 = await runTick(t6, h5, h6);
+ const gem6 = findPool(p6, 'gemini');
+ assert.equal(gem6.refillAtSec, t6);
+ assert.equal(gem6.observedAtSec, t6);
+ assert.equal(gem6.pts.at(-1)[1], 0);
+
+ // Same-minute follow-up reset after climbing to 200 (200 -> 0 within 25s) must not poison post
+ oauthEnabled = true;
+ rpcSnap = null;
+ remGem = 1 - 0.200;
+ await runTick(t7, null, new Map());
+ remGem = 1.0;
+ const p7b = await runTick(t7 + 25, null, new Map());
+ const gem7b = findPool(p7b, 'gemini');
+ assert.equal(gem7b.refillAtSec, t7 + 25);
+ assert.equal(gem7b.pts.at(-1)[1], 0);
+
+ // log429 from pre-refill time never triggers reset and stays in pre segment without poisoning post
+ const preLogDate = new Date((start7dSec + 90 * 60) * 1000);
+ const pad = (n) => String(n).padStart(2, '0');
+ const yr = preLogDate.getFullYear(), mo = pad(preLogDate.getMonth() + 1), da = pad(preLogDate.getDate());
+ const hh = pad(preLogDate.getHours()), mm = pad(preLogDate.getMinutes()), ss = pad(preLogDate.getSeconds());
+ const remDurSec = reset7dSec - Math.floor(preLogDate.getTime() / 1000);
+ const remH = Math.floor(remDurSec / 3600), remM = Math.floor((remDurSec % 3600) / 60), remS = remDurSec % 60;
+ fs.writeFileSync(path.join(logDir, `cli-${yr}${mo}${da}_${hh}${mm}${ss}.log`), [
+  `I${mo}${da} ${hh}:${mm}:${ss}.000 1 auth.go:1] applyAuthResult: email=${email}`,
+  `E${mo}${da} ${hh}:${mm}:${ss}.100 1 err.go:1] transport error (ResourceExhausted, HTTP 429): Gemini model quota reached. Resets in ${remH}h${remM}m${remS}s.`
+ ].join('\n'));
+ const afterLog = await qw.collectAgyQuotaWindows({
+  homeDir: home, stateDir, env, platform: 'linux', timeZone: 'Asia/Shanghai',
+  nowMs: t8 * 1000, skipLiveProbes: true
+ });
+ const gemAfterLog = findPool(afterLog, 'gemini');
+ assert.equal(gemAfterLog.refillAtSec, t7 + 25);
+ assert.equal(gemAfterLog.pts.at(-1)[1], 0, 'pre-refill log429 must never poison post-refill 0%');
+});
+
+test('Codex mid-cycle quota reset: intra-file incremental resume, cache round-trip, and cross-file fresh session', async (t) => {
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-codex-refill-')));
+ const stateDir = path.join(home, 'state');
+ const codexHome = path.join(home, '.codex');
+ const sessDir = path.join(codexHome, 'sessions', '2026', '12');
+ fs.mkdirSync(sessDir, { recursive: true });
+ t.after(() => {
+  qw.resetMemoryCaches(stateDir);
+  fs.rmSync(home, { recursive: true, force: true });
+ });
+
+ const uuid1 = 'aaaaaaaa-1111-4111-8111-111111111111';
+ const uuid2 = 'bbbbbbbb-2222-4222-8222-222222222222';
+ const key1 = qw.codexAccountKey(uuid1);
+ const key2 = qw.codexAccountKey(uuid2);
+ const reset7d = Math.floor(Date.UTC(2026, 11, 29, 0, 0, 0) / 1000);
+ const start7d = reset7d - 10080 * 60;
+ const t1 = start7d + 60 * 60;
+ const t2 = start7d + 120 * 60;
+ const t3 = start7d + 180 * 60;
+ const t4 = start7d + 240 * 60;
+ const t5 = start7d + 300 * 60;
+ const mkLine = (sec, tot, last, usedPct, rSec = reset7d) => JSON.stringify({
+  type: 'event_msg',
+  timestamp: new Date(sec * 1000).toISOString(),
+  payload: {
+   type: 'token_count',
+   info: {
+    total_token_usage: { input_tokens: tot, output_tokens: 100, total_tokens: tot + 100 },
+    last_token_usage: { input_tokens: last, output_tokens: 100, total_tokens: last + 100 }
+   },
+   rate_limits: {
+    limit_id: 'codex', limit_name: null,
+    primary: { used_percent: usedPct, window_minutes: 10080, resets_at: rSec },
+    secondary: null, plan_type: 'pro'
+   }
+  }
+ });
+
+ // Account 1: intra-file mid-cycle reset across byteOffset resume + cache reload
+ const f1 = path.join(sessDir, 'rollout-intra.jsonl');
+ fs.writeFileSync(f1, [
+  JSON.stringify({ type: 'session_meta', timestamp: new Date((t1 - 60) * 1000).toISOString(), payload: { creator_account_id: uuid1 } }),
+  mkLine(t1, 10000, 10000, 62)
+ ].join('\n') + '\n');
+ const env = makeIsolatedEnv(home);
+ const r1 = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: t1 * 1000, timeZone: 'Asia/Shanghai' });
+ const w1 = r1.windows.find((w) => w.accountKey === key1 && w.kind === '7d');
+ assert.equal(w1.pts.at(-1)[1], 620);
+ assert.equal(Object.hasOwn(w1, 'refillAtSec'), false);
+
+ // Append mid-cycle drop 62% -> 0%, then climb 0% -> 18%, then small jitter 18% -> 15%
+ fs.appendFileSync(f1, [mkLine(t2, 12000, 2000, 0), mkLine(t3, 15000, 3000, 18), mkLine(t4, 16000, 1000, 15)].join('\n') + '\n');
+ const m2 = (Date.now() + 5000) / 1000;
+ fs.utimesSync(f1, m2, m2);
+ const r2 = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: t4 * 1000, timeZone: 'Asia/Shanghai' });
+ const w2 = r2.windows.find((w) => w.accountKey === key1 && w.kind === '7d');
+ assert.equal(w2.refillAtSec, t2);
+ assert.deepEqual(w2.pts, [[60, 620], [120, 0], [180, 180], [240, 180]]);
+
+ // Cache reload preserves refillAtSec and allows 2nd reset (18% -> 0%)
+ qw.resetMemoryCaches(stateDir);
+ const rReload = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: t4 * 1000, timeZone: 'Asia/Shanghai' });
+ const wReload = rReload.windows.find((w) => w.accountKey === key1 && w.kind === '7d');
+ assert.equal(wReload.refillAtSec, t2);
+ assert.deepEqual(wReload.pts, [[60, 620], [120, 0], [180, 180], [240, 180]]);
+
+ fs.appendFileSync(f1, mkLine(t5, 18000, 2000, 0) + '\n');
+ const m3 = (Date.now() + 10000) / 1000;
+ fs.utimesSync(f1, m3, m3);
+ const r3 = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: t5 * 1000, timeZone: 'Asia/Shanghai' });
+ const w3 = r3.windows.find((w) => w.accountKey === key1 && w.kind === '7d');
+ assert.equal(w3.refillAtSec, t5);
+ assert.equal(w3.pts.at(-1)[1], 0);
+
+ // Account 2: cross-file fresh session created strictly after pre-reset session ended
+ const f2a = path.join(sessDir, 'rollout-cross-a.jsonl');
+ const f2b = path.join(sessDir, 'rollout-cross-b.jsonl');
+ fs.writeFileSync(f2a, [
+  JSON.stringify({ type: 'session_meta', timestamp: new Date((t1 - 60) * 1000).toISOString(), payload: { creator_account_id: uuid2 } }),
+  mkLine(t1, 10000, 10000, 75)
+ ].join('\n') + '\n');
+ fs.writeFileSync(f2b, [
+  JSON.stringify({ type: 'session_meta', timestamp: new Date((t2 - 60) * 1000).toISOString(), payload: { creator_account_id: uuid2 } }),
+  mkLine(t2, 5000, 5000, 0, reset7d + 25),
+  mkLine(t3, 8000, 3000, 14, reset7d + 25)
+ ].join('\n') + '\n');
+ const payload = await qw.collectQuotaWindowsPayload({
+  homeDir: home, codexHome, stateDir, env, nowMs: t5 * 1000, timeZone: 'Asia/Shanghai', skipLiveProbes: true
+ });
+ const wCross = payload.windows.find((w) => w.accountKey === key2 && w.kind === '7d');
+ assert.ok(wCross);
+ assert.equal(wCross.refillAtSec, t2);
+ assert.deepEqual(wCross.pts, [[60, 750], [120, 0], [180, 140]]);
+});

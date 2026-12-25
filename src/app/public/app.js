@@ -208,6 +208,7 @@ const ZH = {
   "Reset to full month": "恢复整月占比",
   "Invert": "反选",
   "Observed": "观测于",
+  "Mid-cycle reset": "中途重置于",
   "Stale": "旧",
   "ago": "前",
   "Stale quota reading; usage may have changed since observation": "配额数据已陈旧，期间可能已有新消耗"
@@ -3358,6 +3359,9 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
       titleParts.push(state.lang === 'zh'
         ? `${liveBadge.kind} ${t('Remaining')} ${liveBadge.remPct.toFixed(1)}% / ${t('Used')} ${liveBadge.pct.toFixed(1)}% (${liveBadge.countdownStr}后重置)`
         : `${liveBadge.kind} ${liveBadge.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${liveBadge.pct.toFixed(1)}% (resets in ${liveBadge.countdownStr})`);
+      if (liveBadge.refillSec > 0) {
+        titleParts.push(formatQuotaRefillText(liveBadge.refillSec));
+      }
       if (liveBadge.observedSec > 0) {
         titleParts.push(formatQuotaObservedText(liveBadge.obsIso, liveBadge.obsAgeStr));
       }
@@ -3412,6 +3416,9 @@ function renderShareScopePills(groups, accounts, nowSec = Math.floor(Date.now() 
       titleParts.push(state.lang === 'zh'
         ? `${srcPrefix}${b.kind} ${t('Remaining')} ${b.remPct.toFixed(1)}% / ${t('Used')} ${b.pct.toFixed(1)}% (${b.countdownStr}后重置)`
         : `${srcPrefix}${b.kind} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${b.pct.toFixed(1)}% (resets in ${b.countdownStr})`);
+      if (b.refillSec > 0) {
+        titleParts.push(formatQuotaRefillText(b.refillSec));
+      }
       if (b.observedSec > 0) {
         titleParts.push(formatQuotaObservedText(b.obsIso, b.obsAgeStr));
       }
@@ -4239,6 +4246,11 @@ function formatQuotaObservedText(obsIso, obsAgeStr) {
   return state.lang === 'zh'
     ? `${t('Observed')} ${obsIso} (${obsAgeStr}${t('ago')})`
     : `${t('Observed')} ${obsIso} (${obsAgeStr} ${t('ago')})`;
+}
+
+function formatQuotaRefillText(refillSec) {
+  if (!Number.isFinite(refillSec) || refillSec <= 0) return '';
+  return `${t('Mid-cycle reset')} ${formatQuotaIsoDateTime(refillSec)}`;
 }
 
 function accountHasUsageAfterDate(accountId, obsDate) {
@@ -5178,6 +5190,7 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
         peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
         observed: true,
         observedAtSec: Number.isFinite(obs.o) && obs.o > 0 ? obs.o : 0,
+        refillAtSec: Number.isFinite(obs.rf) && obs.rf > 0 ? obs.rf : 0,
         officialTokens: obs.t || 0,
         officialCost: obs.c || 0,
         officialMembers: obs.m || null,
@@ -5195,6 +5208,7 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
           peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
           observed: true,
           observedAtSec: Number.isFinite(obs.o) && obs.o > 0 ? obs.o : 0,
+          refillAtSec: Number.isFinite(obs.rf) && obs.rf > 0 ? obs.rf : 0,
           officialTokens: obs.t || 0,
           officialCost: obs.c || 0,
           officialMembers: obs.m || null,
@@ -5330,6 +5344,7 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
       isCurrent,
       isStale,
       observedAtSec: obsInfo.observedSec,
+      refillAtSec: b.refillAtSec || 0,
       obsAgeSec: obsInfo.obsAgeSec,
       obsAgeStr: obsInfo.obsAgeStr,
       obsIso: obsInfo.obsIso,
@@ -5398,6 +5413,9 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
       const remPart = b.remPct !== null
         ? (state.lang === 'zh' ? ` · 剩 ${Math.round(b.remPct)}%${staleSuffix}` : ` · ${Math.round(b.remPct)}% left${staleSuffix}`)
         : '';
+      const refillPart = b.refillAtSec > 0
+        ? ` · ${formatQuotaRefillText(b.refillAtSec)}`
+        : '';
       const obsPart = b.observedAtSec > 0
         ? ` · ${b.isCurrent ? formatQuotaObservedText(b.obsIso, b.obsAgeStr) : `${t('Observed')} ${b.obsIso}`}`
         : '';
@@ -5407,7 +5425,7 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
       const actionHint = interactiveKind === 'share'
         ? (state.lang === 'zh' ? '点击筛选该周期占比分布' : 'Click to filter share breakdown')
         : (state.lang === 'zh' ? '点击查看该周期明细' : 'Click to inspect cycle details');
-      const tip = `${b.rangeLabel}${remPart}${obsPart}${staleWarnPart} · ${valText} · ${actionHint}`;
+      const tip = `${b.rangeLabel}${remPart}${refillPart}${obsPart}${staleWarnPart} · ${valText} · ${actionHint}`;
       const minHitW = 18;
       let hitX = b.xStart;
       let hitW = b.xWidth;
@@ -5528,6 +5546,9 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
     remTitleParts.push(state.lang === 'zh'
       ? `${t('Remaining')} ${band.remPct.toFixed(1)}% / ${t('Used')} ${band.peakPct.toFixed(1)}%`
       : `${band.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${band.peakPct.toFixed(1)}%`);
+    if (band.refillAtSec > 0) {
+      remTitleParts.push(formatQuotaRefillText(band.refillAtSec));
+    }
     if (band.observedAtSec > 0) {
       remTitleParts.push(band.isCurrent
         ? formatQuotaObservedText(band.obsIso, band.obsAgeStr)
@@ -5674,6 +5695,8 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
       : `· resets in ${countdownStr} (${resetStr})`;
     const obsInfo = evaluateQuotaObservation(accountId, kind, win.o, nowSec);
     const { observedSec, obsAgeSec, obsAgeStr, obsIso, hasUsageAfterObs, isStale, staleTag, staleShortTag } = obsInfo;
+    const refillSec = Number.isFinite(win.rf) && win.rf > 0 ? win.rf : 0;
+    const refillLabel = formatQuotaRefillText(refillSec);
     const tipParts = [];
     if (poolLabel) tipParts.push(poolLabel);
     if (plan) tipParts.push(plan);
@@ -5681,6 +5704,9 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
       ? `${t('Remaining')} ${remPct.toFixed(1)}% / ${t('Used')} ${pct.toFixed(1)}%`
       : `${remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${pct.toFixed(1)}%`);
     tipParts.push(`${t('Reset at')} ${formatQuotaIsoDateTime(win.r)}`);
+    if (refillSec > 0) {
+      tipParts.push(refillLabel);
+    }
     if (observedSec > 0) {
       tipParts.push(formatQuotaObservedText(obsIso, obsAgeStr));
     }
@@ -5698,6 +5724,8 @@ function liveAccountQuotaBadges(accountId, nowSec = Math.floor(Date.now() / 1000
       remainingSec,
       countdownStr,
       resetStr,
+      refillSec,
+      refillLabel,
       observedSec,
       obsAgeSec,
       obsAgeStr,
@@ -5834,11 +5862,12 @@ function buildCompactQuotaChipTooltip(meta, badges, isShareAccount) {
   lines.push(formatAccountTitleWithPlan(meta.alias, meta.provider, plan));
   for (const b of badges) {
     const dt = formatQuotaIsoDateTime(b.resetSec);
+    const refillPart = b.refillSec > 0 ? ` · ${formatQuotaRefillText(b.refillSec)}` : '';
     const obsPart = b.observedSec > 0 ? ` · ${formatQuotaObservedText(b.obsIso, b.obsAgeStr)}` : '';
     if (state.lang === 'zh') {
-      lines.push(`${b.kind} ${t('Remaining')} ${b.remPct.toFixed(1)}% / ${t('Used')} ${b.pct.toFixed(1)}% · ${b.countdownStr}后重置 (${dt})${obsPart}`);
+      lines.push(`${b.kind} ${t('Remaining')} ${b.remPct.toFixed(1)}% / ${t('Used')} ${b.pct.toFixed(1)}% · ${b.countdownStr}后重置 (${dt})${refillPart}${obsPart}`);
     } else {
-      lines.push(`${b.kind} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${b.pct.toFixed(1)}% · resets in ${b.countdownStr} (${dt})${obsPart}`);
+      lines.push(`${b.kind} ${b.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${b.pct.toFixed(1)}% · resets in ${b.countdownStr} (${dt})${refillPart}${obsPart}`);
     }
   }
   if (badges.some((b) => b.isStale)) {

@@ -54,6 +54,7 @@ npm run preview
   - **Tier 3 可选 CLI 回退**：默认关闭；在需要时可在 `.env` 中显式设置 `TOKEN_MONITOR_QUOTA_CLI_FALLBACK=1`，当 Tier 1/Tier 2 未覆盖该账号时（同时兼容桌面 IDE 与纯 CLI 宿主机），回退调用本地 `agy` CLI 读取配额。
   - **零窗口 `accountPlan` 持久化**：当 OAuth 或 RPC 返回账号订阅等级（`Pro`/`Free`/`Ultra`）但暂无可用 `resetTime` 窗口（零窗口）时，仍独立上报 `accountPlan`（含 `planUpdatedAt`），确保服务端与页面持久展示准确套餐徽标；
   - **`log429` 历史锚点与池级归因**：结合本地日志中的 429 限流时间戳重建历史耗尽锚点，并关联每次配额窗口内的分模型池 Token / 估算费用消耗。
+- **周期内官方配额重置（`refillAtSec`）**：当同一 `resetSec` 窗口内出现较新观测的官方骤降（降幅 `>= 5.0%`，或由 `>= 2.0%` 归零至 `0%`，同时过滤小幅抖动、旧时间戳、5 分钟内低优先级回退及 `log429`）时，自动记录 `refillAtSec` 并按重置前后双段独立执行单调包络归一化，同时使 `ackedWindowHashes` 失效以立即触发增量上报（兼容 Antigravity 与 Codex）。
 - **按窗口哈希增量上报**：本地记录服务端已确认的窗口与套餐摘要（`ackedWindowHashes`），仅在服务端声明 `capabilities.quotaWindows: 1` 且窗口或套餐元数据发生变化时随 `/api/ingest` 或 `/api/ingest/delta` 附带 `quotaWindows`，避免重复上传与打破空闲心跳。
 
 首次安装未指定名称时，脚本在交互终端询问；非交互运行缺少名称时会停止，由 agent 询问用户后以 `--name` 重试。名称保存在 `.env` 的 `TOKEN_MONITOR_DEVICE_NAME`，上传时作为 `displayName` 附加到原生协议。

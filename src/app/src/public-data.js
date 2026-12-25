@@ -23,6 +23,8 @@ const MASKED_EMAIL_FULL_RE = /^[a-z0-9._%+-]{0,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9
 const MASKED_EMAIL_LEGACY_RE = /^[a-z0-9._%+-]{1,2}\*{3}[a-z0-9._%+-]{0,2}@[a-z0-9.-]*\*{3}$/;
 const EXPIRED_PERIOD_INPUT = Object.freeze({ capabilities: { tokenComponents: true } });
 const DEFAULT_STALE_AFTER_MS = 2 * 60 * 60 * 1000;
+const MID_CYCLE_DROP_MIN_TENTHS = 50;
+const MID_CYCLE_ZERO_DROP_MIN_PREV = 20;
 const MONTH_FORMATTERS = new Map();
 
 function number(value) {
@@ -502,12 +504,47 @@ function projectPublicStats(snapshot, schemaVersion = 1) {
   };
 }
 
-function thinQuotaPoints(pts, maxPts) {
+function isMidCycleQuotaDrop(prevUsed, nextUsed) {
+  return Number.isFinite(prevUsed)
+    && Number.isFinite(nextUsed)
+    && nextUsed < prevUsed
+    && ((nextUsed === 0 && prevUsed >= MID_CYCLE_ZERO_DROP_MIN_PREV)
+      || (prevUsed - nextUsed) >= MID_CYCLE_DROP_MIN_TENTHS);
+}
+
+function thinQuotaPoints(pts, maxPts, refillDtMin = null) {
   if (!Array.isArray(pts) || pts.length <= maxPts) {
     return Array.isArray(pts) ? pts.slice() : [];
   }
   if (maxPts <= 0) return [];
   if (maxPts === 1) return [pts[pts.length - 1]];
+  if (typeof refillDtMin === 'number' && Number.isFinite(refillDtMin)) {
+    const splitDt = Math.max(0, Math.round(refillDtMin));
+    const pre = [];
+    const post = [];
+    for (let i = 0; i < pts.length; i++) {
+      if (Array.isArray(pts[i]) && pts[i][0] < splitDt) pre.push(pts[i]);
+      else post.push(pts[i]);
+    }
+    if (pre.length > 0 && post.length > 0) {
+      if (maxPts === 2) {
+        return post.length >= 2
+          ? [post[0], post[post.length - 1]]
+          : [pre[pre.length - 1], post[0]];
+      }
+      const total = pre.length + post.length;
+      const minPre = 1;
+      const minPost = Math.min(post.length, 2);
+      let postBudget = Math.round((post.length / total) * maxPts);
+      postBudget = Math.max(minPost, Math.min(post.length, maxPts - minPre, postBudget));
+      let preBudget = maxPts - postBudget;
+      if (preBudget > pre.length) {
+        preBudget = pre.length;
+        postBudget = maxPts - preBudget;
+      }
+      return thinQuotaPoints(pre, preBudget).concat(thinQuotaPoints(post, postBudget));
+    }
+  }
   const out = new Array(maxPts);
   const lastIdx = pts.length - 1;
   const denom = maxPts - 1;
@@ -517,7 +554,29 @@ function thinQuotaPoints(pts, maxPts) {
   return out;
 }
 
-function mergeQuotaPoints(existingPts, incomingPts, maxPts, windowMin, incomingShiftMin = 0, existingShiftMin = 0) {
+function buildMonotonicQuotaSegment(dts, byDt) {
+  const mono = new Array(dts.length);
+  let runMax = 0;
+  for (let i = 0; i < dts.length; i++) {
+    const dt = dts[i];
+    const u = byDt.get(dt);
+    if (u > runMax) runMax = u;
+    mono[i] = [dt, runMax];
+  }
+
+  const pruned = [];
+  for (let i = 0; i < mono.length; i++) {
+    if (i === 0 || i === mono.length - 1) {
+      pruned.push(mono[i]);
+      continue;
+    }
+    if (mono[i - 1][1] === mono[i][1] && mono[i][1] === mono[i + 1][1]) continue;
+    pruned.push(mono[i]);
+  }
+  return pruned;
+}
+
+function mergeQuotaPoints(existingPts, incomingPts, maxPts, windowMin, incomingShiftMin = 0, existingShiftMin = 0, refillDtMin = null) {
   const maxDt = Math.max(0, Math.round(number(windowMin))) + 15;
   const byDt = new Map();
   const addPoint = (pt, shiftMin) => {
@@ -540,25 +599,26 @@ function mergeQuotaPoints(existingPts, incomingPts, maxPts, windowMin, incomingS
   if (byDt.size === 0) return [];
 
   const sortedDts = [...byDt.keys()].sort((a, b) => a - b);
-  const mono = new Array(sortedDts.length);
-  let runMax = 0;
-  for (let i = 0; i < sortedDts.length; i++) {
-    const dt = sortedDts[i];
-    const u = byDt.get(dt);
-    if (u > runMax) runMax = u;
-    mono[i] = [dt, runMax];
+  const hasRefill = typeof refillDtMin === 'number' && Number.isFinite(refillDtMin);
+  if (!hasRefill) {
+    return thinQuotaPoints(buildMonotonicQuotaSegment(sortedDts, byDt), maxPts);
   }
 
-  const pruned = [];
-  for (let i = 0; i < mono.length; i++) {
-    if (i === 0 || i === mono.length - 1) {
-      pruned.push(mono[i]);
-      continue;
-    }
-    if (mono[i - 1][1] === mono[i][1] && mono[i][1] === mono[i + 1][1]) continue;
-    pruned.push(mono[i]);
+  const splitDt = Math.max(0, Math.min(maxDt, Math.round(refillDtMin)));
+  const preDts = [];
+  const postDts = [];
+  for (let i = 0; i < sortedDts.length; i++) {
+    if (sortedDts[i] < splitDt) preDts.push(sortedDts[i]);
+    else postDts.push(sortedDts[i]);
   }
-  return thinQuotaPoints(pruned, maxPts);
+  if (preDts.length === 0) {
+    return thinQuotaPoints(buildMonotonicQuotaSegment(postDts, byDt), maxPts);
+  }
+  if (postDts.length === 0) {
+    return thinQuotaPoints(buildMonotonicQuotaSegment(preDts, byDt), maxPts);
+  }
+  const combined = buildMonotonicQuotaSegment(preDts, byDt).concat(buildMonotonicQuotaSegment(postDts, byDt));
+  return thinQuotaPoints(combined, maxPts, splitDt);
 }
 
 function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, validUserIds = null, publicAccounts = []) {
@@ -635,14 +695,24 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
         latestWm = row.windowMin;
       }
 
-      const thinned = thinQuotaPoints(row.pts, maxPts);
+      const refillAtSec = (
+        typeof row.refillAtSec === 'number'
+        && Number.isSafeInteger(row.refillAtSec)
+        && row.refillAtSec > 0
+      ) ? row.refillAtSec : 0;
+      const refillDtMin = refillAtSec > 0
+        ? Math.max(0, Math.round((refillAtSec - row.startSec) / 60))
+        : null;
+      const thinned = thinQuotaPoints(row.pts, maxPts, refillDtMin);
       const flatPts = new Array(thinned.length * 2);
       for (let i = 0; i < thinned.length; i++) {
         flatPts[i * 2] = Math.round(number(thinned[i][0]));
         flatPts[i * 2 + 1] = Math.min(1000, Math.round(number(thinned[i][1])));
       }
       const lastPtUsed = thinned.length > 0 ? flatPts[flatPts.length - 1] : 0;
-      const peakUsed = Math.min(1000, Math.max(Math.round(number(row.maxUsedTenths)), lastPtUsed));
+      const peakUsed = (refillAtSec > 0 && thinned.length > 0)
+        ? lastPtUsed
+        : Math.min(1000, Math.max(Math.round(number(row.maxUsedTenths)), lastPtUsed));
 
       const byUser = Object.create(null);
       if (row.devices && typeof row.devices === 'object') {
@@ -678,6 +748,7 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
         r: row.resetSec,
         u: peakUsed,
         o: row.lastObservedSec || 0,
+        ...(refillAtSec > 0 ? { rf: refillAtSec } : {}),
         src: QUOTA_SOURCES.has(row.source) ? row.source : 'oauth',
         p: flatPts,
         t: totalTokens,
@@ -1202,6 +1273,7 @@ module.exports = {
   combinePeriods,
   historyRow,
   accountHistoryRow,
+  isMidCycleQuotaDrop,
   thinQuotaPoints,
   mergeQuotaPoints,
   buildPublicQuotaWindows,

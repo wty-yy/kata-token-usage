@@ -13,6 +13,7 @@ const {
   number,
   cleanLabel,
   isUltraPlanDowngrade,
+  isMidCycleQuotaDrop,
   mergeQuotaPoints
 } = require('./public-data');
 
@@ -25,6 +26,47 @@ const QUOTA_SOURCE_RANK = Object.freeze({
   oauth: 4,
   codex_jsonl: 4
 });
+
+function latestShiftedPoint(pts, shiftMin, maxDt) {
+  if (!Array.isArray(pts) || pts.length === 0) return null;
+  let bestDt = -1;
+  let bestUsed = 0;
+  for (const pt of pts) {
+    if (!Array.isArray(pt) || pt.length !== 2) continue;
+    const rawDt = pt[0];
+    const rawUsed = pt[1];
+    if (typeof rawDt !== 'number' || !Number.isFinite(rawDt)) continue;
+    if (typeof rawUsed !== 'number' || !Number.isFinite(rawUsed)) continue;
+    const dt = Math.max(0, Math.min(maxDt, Math.round(rawDt + shiftMin)));
+    const used = Math.max(0, Math.min(1000, Math.round(rawUsed)));
+    if (dt > bestDt || (dt === bestDt && used > bestUsed)) {
+      bestDt = dt;
+      bestUsed = used;
+    }
+  }
+  return bestDt >= 0 ? { dt: bestDt, used: bestUsed } : null;
+}
+
+function earliestPostRefillUsed(pts, shiftMin, maxDt, splitDt) {
+  if (!Array.isArray(pts) || pts.length === 0) return null;
+  let firstDt = Infinity;
+  let firstUsed = 0;
+  for (const pt of pts) {
+    if (!Array.isArray(pt) || pt.length !== 2) continue;
+    const rawDt = pt[0];
+    const rawUsed = pt[1];
+    if (typeof rawDt !== 'number' || !Number.isFinite(rawDt)) continue;
+    if (typeof rawUsed !== 'number' || !Number.isFinite(rawUsed)) continue;
+    const dt = Math.max(0, Math.min(maxDt, Math.round(rawDt + shiftMin)));
+    if (dt < splitDt) continue;
+    const used = Math.max(0, Math.min(1000, Math.round(rawUsed)));
+    if (dt < firstDt || (dt === firstDt && used > firstUsed)) {
+      firstDt = dt;
+      firstUsed = used;
+    }
+  }
+  return Number.isFinite(firstDt) ? firstUsed : null;
+}
 
 function normalizeStoredBreakdownMap(src, defaultUnclassifiedToTokens) {
   const out = Object.create(null);
@@ -568,24 +610,17 @@ class HistoryArchive {
         const existingSource = existingPayload && QUOTA_SOURCES.has(existingPayload.source) ? existingPayload.source : null;
         const incomingRank = QUOTA_SOURCE_RANK[incomingSource] || 1;
         const existingRank = existingSource ? (QUOTA_SOURCE_RANK[existingSource] || 1) : 0;
-        const upgradingFromLog429 = Boolean(existing && existingSource === 'log429' && incomingSource !== 'log429');
+        const existingRefillAt = (
+          typeof existingPayload?.refillAtSec === 'number'
+          && Number.isSafeInteger(existingPayload.refillAtSec)
+          && existingPayload.refillAtSec > 0
+        ) ? existingPayload.refillAtSec : 0;
+        const upgradingFromLog429 = Boolean(existing && existingSource === 'log429' && incomingSource !== 'log429' && existingRefillAt === 0);
 
         const windowKey = existing ? existing.window_key : String(win.resetSec);
         const startSec = (!existing || upgradingFromLog429) ? win.startSec : existing.start_sec;
         const resetSec = (!existing || upgradingFromLog429) ? win.resetSec : existing.reset_sec;
         const windowMin = (!existing || upgradingFromLog429) ? win.windowMin : existing.window_min;
-        const source = (!existing || incomingRank > existingRank) ? incomingSource : existingSource;
-
-        const existingShiftMin = (existing && upgradingFromLog429) ? Math.round((existing.start_sec - startSec) / 60) : 0;
-        const incomingShiftMin = (existing && !upgradingFromLog429) ? Math.round((win.startSec - startSec) / 60) : 0;
-        const mergedPts = mergeQuotaPoints(
-          existingPayload?.pts || [],
-          win.pts || [],
-          maxPts,
-          windowMin,
-          incomingShiftMin,
-          existingShiftMin
-        );
 
         const existingPlan = cleanLabel(existing?.plan, 48);
         const inPlan = cleanLabel(win.plan, 48);
@@ -594,12 +629,37 @@ class HistoryArchive {
           : (isUltraPlanDowngrade(existingPlan, inPlan) ? existingPlan : inPlan);
         const inLabel = cleanLabel(win.poolLabel, 48);
         const poolLabel = inLabel || existingPayload?.poolLabel || pool;
-        const inObs = (typeof win.observedAtSec === 'number' && Number.isSafeInteger(win.observedAtSec) && win.observedAtSec > 0)
+        const existingObs = existing?.last_observed_sec || 0;
+        const hasExplicitObs = typeof win.observedAtSec === 'number' && Number.isSafeInteger(win.observedAtSec) && win.observedAtSec > 0;
+        const inObs = hasExplicitObs
           ? win.observedAtSec
           : Math.min(nowSec, resetSec);
-        const lastObservedSec = Math.max(existing?.last_observed_sec || 0, inObs);
-        const ptsMax = mergedPts.length > 0 ? mergedPts[mergedPts.length - 1][1] : 0;
-        const maxUsedTenths = Math.min(1000, Math.max(existing?.max_used_tenths || 0, ptsMax));
+
+        const existingShiftMin = (existing && upgradingFromLog429) ? Math.round((existing.start_sec - startSec) / 60) : 0;
+        const incomingShiftMin = (existing && !upgradingFromLog429) ? Math.round((win.startSec - startSec) / 60) : 0;
+        const maxDt = Math.max(0, Math.round(number(windowMin))) + 15;
+
+        const existingPts = Array.isArray(existingPayload?.pts) ? existingPayload.pts : [];
+        const existingLastPt = latestShiftedPoint(existingPts, existingShiftMin, maxDt);
+        const existingCurUsed = existingLastPt
+          ? existingLastPt.used
+          : Math.max(0, Math.min(1000, Math.round(number(existing?.max_used_tenths || 0))));
+        const existingLastDt = existingLastPt ? existingLastPt.dt : -1;
+
+        const incomingPts = Array.isArray(win.pts) ? win.pts : [];
+        const incomingLastPt = latestShiftedPoint(incomingPts, incomingShiftMin, maxDt);
+        const incomingLastDt = incomingLastPt ? incomingLastPt.dt : -1;
+        const incomingLastUsed = incomingLastPt ? incomingLastPt.used : 0;
+
+        const rawIncomingRefillAt = (
+          typeof win.refillAtSec === 'number'
+          && Number.isSafeInteger(win.refillAtSec)
+          && win.refillAtSec >= win.startSec
+          && win.refillAtSec <= win.resetSec
+        ) ? win.refillAtSec : 0;
+        const incomingRefillAt = rawIncomingRefillAt > 0
+          ? Math.max(startSec, Math.min(resetSec, rawIncomingRefillAt))
+          : 0;
 
         const devices = existingPayload?.devices && typeof existingPayload.devices === 'object'
           ? { ...existingPayload.devices }
@@ -612,9 +672,163 @@ class HistoryArchive {
           at: inObs
         };
 
+        let stalePreRefill = Boolean(existing && existingRefillAt > 0 && incomingRefillAt === 0 && inObs <= existingRefillAt);
+        if (!stalePreRefill && existing && existingRefillAt > 0 && incomingRefillAt > 0 && incomingRefillAt < existingRefillAt && inObs <= existingRefillAt && incomingLastPt) {
+          const existingRefillDtMin = Math.max(0, Math.min(maxDt, Math.round((existingRefillAt - startSec) / 60)));
+          const postStartUsed = earliestPostRefillUsed(existingPts, existingShiftMin, maxDt, existingRefillDtMin);
+          if (incomingLastUsed > (postStartUsed !== null ? postStartUsed : existingCurUsed)) {
+            stalePreRefill = true;
+          }
+        }
+
+        let source;
+        let mergedPts;
+        let lastObservedSec;
+        let maxUsedTenths;
+        let refillAtSec;
+
+        if (stalePreRefill) {
+          source = existingSource || incomingSource;
+          mergedPts = existingPts;
+          lastObservedSec = existingObs;
+          maxUsedTenths = existing.max_used_tenths || 0;
+          refillAtSec = existingRefillAt;
+        } else {
+          source = (!existing || incomingRank > existingRank) ? incomingSource : existingSource;
+          refillAtSec = existingRefillAt;
+
+          if (incomingRefillAt > 0 && incomingSource !== 'log429' && incomingLastPt) {
+            if (!existing || existingRefillAt === 0) {
+              if (!existing || inObs > existingObs || incomingRefillAt >= existingObs - 300 || isMidCycleQuotaDrop(existingCurUsed, incomingLastUsed)) {
+                refillAtSec = incomingRefillAt;
+              }
+            } else if (incomingRefillAt > existingRefillAt && inObs > existingObs && isMidCycleQuotaDrop(existingCurUsed, incomingLastUsed)) {
+              refillAtSec = incomingRefillAt;
+            } else {
+              refillAtSec = Math.min(existingRefillAt, incomingRefillAt);
+            }
+          } else if (existing && incomingRefillAt === 0 && incomingSource !== 'log429' && incomingLastPt) {
+            const implicitFreshOk = inObs > existingObs
+              && (incomingLastUsed === 0
+                ? (incomingRank >= existingRank || (inObs - existingObs) >= 300)
+                : (inObs - existingObs) >= 300);
+            if (implicitFreshOk && incomingLastDt >= existingLastDt && isMidCycleQuotaDrop(existingCurUsed, incomingLastUsed)) {
+              refillAtSec = Math.max(startSec, Math.min(resetSec, inObs));
+            }
+          }
+
+          if (refillAtSec > 0) {
+            const refillDtMin = Math.max(0, Math.min(maxDt, Math.round((refillAtSec - startSec) / 60)));
+            let filteredExistingPts = existingPts;
+            if (refillAtSec > existingRefillAt) {
+              filteredExistingPts = existingPts.filter((pt) => {
+                if (!Array.isArray(pt) || pt.length !== 2) return false;
+                if (typeof pt[0] !== 'number' || !Number.isFinite(pt[0])) return false;
+                const dt = Math.max(0, Math.min(maxDt, Math.round(pt[0] + existingShiftMin)));
+                return dt < refillDtMin;
+              });
+            } else if (existingRefillAt > 0 && refillAtSec < existingRefillAt) {
+              const prevRefillDtMin = Math.max(0, Math.min(maxDt, Math.round((existingRefillAt - startSec) / 60)));
+              filteredExistingPts = existingPts.filter((pt) => {
+                if (!Array.isArray(pt) || pt.length !== 2) return false;
+                if (typeof pt[0] !== 'number' || !Number.isFinite(pt[0])) return false;
+                const dt = Math.max(0, Math.min(maxDt, Math.round(pt[0] + existingShiftMin)));
+                return dt < refillDtMin || dt >= prevRefillDtMin;
+              });
+            }
+
+            let effectiveIncomingPts = incomingPts;
+            let effectiveIncomingShiftMin = incomingShiftMin;
+            if (rawIncomingRefillAt > 0) {
+              const inMaxDt = Math.max(0, Math.round(number(win.windowMin))) + 15;
+              let origIncomingRefillDtMin = Math.max(0, Math.min(inMaxDt, Math.round((rawIncomingRefillAt - win.startSec) / 60)));
+              let maxOrigRawDt = -1;
+              for (const pt of incomingPts) {
+                if (!Array.isArray(pt) || pt.length !== 2) continue;
+                if (typeof pt[0] !== 'number' || !Number.isFinite(pt[0]) || typeof pt[1] !== 'number' || !Number.isFinite(pt[1])) continue;
+                const normRawDt = Math.max(0, Math.min(inMaxDt, Math.round(pt[0])));
+                if (normRawDt > maxOrigRawDt) maxOrigRawDt = normRawDt;
+              }
+              if (maxOrigRawDt >= 0 && maxOrigRawDt < origIncomingRefillDtMin) {
+                origIncomingRefillDtMin = maxOrigRawDt;
+              }
+              const incomingRefillDtMin = incomingRefillAt > refillAtSec
+                ? Math.max(0, Math.min(maxDt, Math.round((incomingRefillAt - startSec) / 60)))
+                : refillDtMin;
+              effectiveIncomingPts = [];
+              for (const pt of incomingPts) {
+                if (!Array.isArray(pt) || pt.length !== 2) continue;
+                const rawDt = pt[0];
+                const rawUsed = pt[1];
+                if (typeof rawDt !== 'number' || !Number.isFinite(rawDt) || typeof rawUsed !== 'number' || !Number.isFinite(rawUsed)) continue;
+                const normRawDt = Math.max(0, Math.min(inMaxDt, Math.round(rawDt)));
+                const dt = Math.max(0, Math.min(maxDt, Math.round(rawDt + incomingShiftMin)));
+                const used = Math.max(0, Math.min(1000, Math.round(rawUsed)));
+                if (normRawDt < origIncomingRefillDtMin) {
+                  if (dt < refillDtMin) effectiveIncomingPts.push([dt, used]);
+                } else {
+                  effectiveIncomingPts.push([Math.min(maxDt, Math.max(dt, incomingRefillDtMin)), used]);
+                }
+              }
+              effectiveIncomingShiftMin = 0;
+            } else if (incomingLastPt && incomingLastPt.dt < refillDtMin) {
+              const inObsDtMin = Math.max(0, Math.min(maxDt, Math.round((inObs - startSec) / 60)));
+              const snapFreshJitter = existingRefillAt > 0
+                && hasExplicitObs
+                && inObs > existingRefillAt
+                && incomingLastPt.dt === refillDtMin - 1
+                && inObsDtMin >= refillDtMin
+                && (inObsDtMin - incomingLastPt.dt) <= 1;
+              if (refillAtSec > existingRefillAt || snapFreshJitter) {
+                effectiveIncomingPts = [];
+                let replaced = false;
+                for (const pt of incomingPts) {
+                  if (!Array.isArray(pt) || pt.length !== 2) continue;
+                  const rawDt = pt[0];
+                  const rawUsed = pt[1];
+                  if (typeof rawDt !== 'number' || !Number.isFinite(rawDt) || typeof rawUsed !== 'number' || !Number.isFinite(rawUsed)) continue;
+                  const dt = Math.max(0, Math.min(maxDt, Math.round(rawDt + incomingShiftMin)));
+                  const used = Math.max(0, Math.min(1000, Math.round(rawUsed)));
+                  if (!replaced && dt === incomingLastPt.dt && used === incomingLastPt.used) {
+                    effectiveIncomingPts.push([refillDtMin, used]);
+                    replaced = true;
+                  } else {
+                    effectiveIncomingPts.push([dt, used]);
+                  }
+                }
+                effectiveIncomingShiftMin = 0;
+              }
+            }
+
+            mergedPts = mergeQuotaPoints(
+              filteredExistingPts,
+              effectiveIncomingPts,
+              maxPts,
+              windowMin,
+              effectiveIncomingShiftMin,
+              existingShiftMin,
+              refillDtMin
+            );
+            maxUsedTenths = mergedPts.length > 0 ? mergedPts[mergedPts.length - 1][1] : 0;
+          } else {
+            mergedPts = mergeQuotaPoints(
+              existingPts,
+              incomingPts,
+              maxPts,
+              windowMin,
+              incomingShiftMin,
+              existingShiftMin
+            );
+            const ptsMax = mergedPts.length > 0 ? mergedPts[mergedPts.length - 1][1] : 0;
+            maxUsedTenths = Math.min(1000, Math.max(existing?.max_used_tenths || 0, ptsMax));
+          }
+          lastObservedSec = Math.max(existingObs, inObs);
+        }
+
         const nextPayload = {
           poolLabel,
           source,
+          ...(refillAtSec > 0 ? { refillAtSec } : {}),
           pts: mergedPts,
           devices
         };
@@ -653,6 +867,11 @@ class HistoryArchive {
       } catch {
         payload = {};
       }
+      const refillAtSec = (
+        typeof payload?.refillAtSec === 'number'
+        && Number.isSafeInteger(payload.refillAtSec)
+        && payload.refillAtSec > 0
+      ) ? payload.refillAtSec : 0;
       out[i] = {
         provider: r.provider,
         accountKey: r.account_key,
@@ -665,6 +884,7 @@ class HistoryArchive {
         plan: r.plan || '',
         maxUsedTenths: r.max_used_tenths || 0,
         lastObservedSec: r.last_observed_sec || 0,
+        refillAtSec,
         poolLabel: typeof payload?.poolLabel === 'string' && payload.poolLabel ? payload.poolLabel : r.pool,
         source: typeof payload?.source === 'string' && QUOTA_SOURCES.has(payload.source) ? payload.source : 'oauth',
         pts: Array.isArray(payload?.pts) ? payload.pts : [],

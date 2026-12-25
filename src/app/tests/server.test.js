@@ -21,6 +21,10 @@ const {
   buildMonthlyShareSnapshot,
   buildPublicAccounts,
   buildPublicQuotaWindows,
+  isMidCycleQuotaDrop,
+  thinQuotaPoints,
+  mergeQuotaPoints,
+  projectPublicStats,
   normalizeGroupsConfig,
   sanitizeMaskedEmailHint,
   mergeMaskedEmailHint
@@ -3871,4 +3875,562 @@ test('mixed-fleet Ultra 5x/20x anti-downgrade guard and Codex Pro Max across arc
   stats = await (await request('/api/public/stats')).json();
   assert.equal(stats.quotaWindows.accounts.find((a) => a.id === agyBatchUp).plan, 'Google AI Ultra 5x');
   assert.equal(stats.quotaWindows.accounts.find((a) => a.id === agyBatchKeep).plan, 'Google AI Ultra 20x');
+});
+
+test('mid-cycle quota reset: predicate, segmented merge/thinning, mixed-fleet safety, implicit refill, 2nd reset, and public v1/v2 projection', async (t) => {
+  // 1. Unit checks: isMidCycleQuotaDrop predicate
+  assert.equal(isMidCycleQuotaDrop(561, 0), true);
+  assert.equal(isMidCycleQuotaDrop(808, 120), true);
+  assert.equal(isMidCycleQuotaDrop(20, 0), true);
+  assert.equal(isMidCycleQuotaDrop(19, 0), false);
+  assert.equal(isMidCycleQuotaDrop(561, 511), true);
+  assert.equal(isMidCycleQuotaDrop(561, 512), false);
+  assert.equal(isMidCycleQuotaDrop(561, 561), false);
+  assert.equal(isMidCycleQuotaDrop(100, 200), false);
+  assert.equal(isMidCycleQuotaDrop(NaN, 0), false);
+  assert.equal(isMidCycleQuotaDrop(500, null), false);
+  assert.equal(isMidCycleQuotaDrop('500', 0), false);
+
+  // 2. Unit checks: mergeQuotaPoints single-segment vs segmented + boundary-preserving thinning
+  assert.deepEqual(
+    mergeQuotaPoints([[60, 561]], [[120, 0], [180, 120]], 36, 10080, 0, 0, null),
+    [[60, 561], [180, 561]]
+  );
+  assert.deepEqual(
+    mergeQuotaPoints(
+      [[10, 200], [30, 561], [60, 561], [90, 561]],
+      [[120, 0], [130, 0], [140, 0], [160, 120], [180, 90], [200, 250]],
+      36,
+      10080,
+      0,
+      0,
+      120
+    ),
+    [[10, 200], [30, 561], [90, 561], [120, 0], [140, 0], [160, 120], [180, 120], [200, 250]]
+  );
+
+  // Boundary preservation when thinning 50 points down to maxPts=20 (and 36 -> 32 via thinQuotaPoints)
+  const preDense = Array.from({ length: 25 }, (_, i) => [i * 10, (i + 1) * 20]); // ends at [240, 500]
+  const postDense = Array.from({ length: 25 }, (_, i) => [300 + i * 10, i * 15]); // starts [300, 0], ends [540, 360]
+  const mergedDense = mergeQuotaPoints(preDense, postDense, 20, 10080, 0, 0, 300);
+  assert.equal(mergedDense.length, 20);
+  assert.deepEqual(mergedDense[mergedDense.length - 1], [540, 360]);
+  const dropIdx = mergedDense.findIndex((pt) => pt[0] === 300);
+  assert.ok(dropIdx > 0, 'post-refill start [300, 0] must be preserved after thinning');
+  assert.deepEqual(mergedDense[dropIdx], [300, 0]);
+  assert.deepEqual(mergedDense[dropIdx - 1], [240, 500]);
+
+  const pts36 = [
+    ...Array.from({ length: 18 }, (_, i) => [i * 20, (i + 1) * 30]), // ends [340, 540]
+    ...Array.from({ length: 18 }, (_, i) => [400 + i * 20, i * 10])  // starts [400, 0], ends [740, 170]
+  ];
+  const thinned32 = thinQuotaPoints(pts36, 32, 400);
+  assert.equal(thinned32.length, 32);
+  const tDropIdx = thinned32.findIndex((pt) => pt[0] === 400);
+  assert.ok(tDropIdx > 0);
+  assert.deepEqual(thinned32[tDropIdx - 1], [340, 540]);
+  assert.deepEqual(thinned32[tDropIdx], [400, 0]);
+  assert.deepEqual(thinned32[thinned32.length - 1], [740, 170]);
+
+  // 3. Full server + archive + public-data integration across all 5 mid-cycle reset cases
+  let nowMs = Date.parse('2026-12-25T10:00:00Z');
+  const baseSec = Math.floor(nowMs / 1000);
+  const startSec = baseSec - 3 * 86400; // 4320 min elapsed at baseSec
+  const resetSec = startSec + 10080 * 60;
+  const { app, request } = await fixture(t, { now: () => nowMs });
+
+  const acctExplicit = 'agy_122500000001';
+  const acctMixed = 'agy_122500000002';
+  const acctTwoDevA = 'agy_122500000003';
+  const acctTwoDevB = 'agy_122500000004';
+  const acctImplicit = 'agy_122500000005';
+  const acctSecondReset = 'agy_122500000006';
+
+  const makeWin = (accountKey, overrides = {}) => ({
+    provider: 'antigravity',
+    accountKey,
+    pool: 'gemini_pro',
+    poolLabel: 'Gemini Pro',
+    kind: '7d',
+    windowMin: 10080,
+    startSec,
+    resetSec,
+    plan: 'Google AI Ultra 5x',
+    source: 'oauth',
+    observedAtSec: baseSec,
+    pts: [[4320, 561]],
+    tokens: 100_000,
+    cost: 1.0,
+    messages: 10,
+    ...overrides
+  });
+
+  // Case 1: Explicit refill 561 -> 0, idempotency, and post-refill climb 0 -> 120
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a', 1000),
+    quotaWindows: { version: 1, windows: [makeWin(acctExplicit)] }
+  })).status, 200);
+
+  let pub = await (await request('/api/public/stats')).json();
+  let expWin = pub.quotaWindows.series.find((s) => s.a === acctExplicit).w[0];
+  assert.equal(expWin.u, 561);
+  assert.equal(Object.hasOwn(expWin, 'rf'), false);
+
+  const refill1Sec = baseSec + 3600; // dt = 4380
+  nowMs = refill1Sec * 1000;
+  const refill1Win = makeWin(acctExplicit, {
+    observedAtSec: refill1Sec,
+    refillAtSec: refill1Sec,
+    pts: [[4320, 561], [4380, 0]],
+    tokens: 110_000,
+    cost: 1.1
+  });
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a', 1100),
+    quotaWindows: { version: 1, windows: [refill1Win] }
+  })).status, 200);
+
+  // Repeating exact explicit refill is idempotent (changed === false)
+  assert.equal(
+    app.archive.captureQuotaWindows('user-a', 'dev-a', { version: 1, windows: [refill1Win] }, nowMs).changed,
+    false
+  );
+
+  let rowExp = app.archive.readQuotaWindows(nowMs).find((r) => r.accountKey === acctExplicit);
+  assert.equal(rowExp.refillAtSec, refill1Sec);
+  assert.equal(rowExp.maxUsedTenths, 0);
+  assert.deepEqual(rowExp.pts, [[4320, 561], [4380, 0]]);
+
+  pub = await (await request('/api/public/stats')).json();
+  expWin = pub.quotaWindows.series.find((s) => s.a === acctExplicit).w[0];
+  assert.equal(expWin.u, 0);
+  assert.equal(expWin.rf, refill1Sec);
+  assert.equal(expWin.o, refill1Sec);
+  assert.deepEqual(expWin.p, [4320, 561, 4380, 0]);
+  // Schema v2 projection preserves u=0 and rf
+  const pubV2 = projectPublicStats(app.publicSnapshot(), 2);
+  const expWinV2 = pubV2.quotaWindows.series.find((s) => s.a === acctExplicit).w[0];
+  assert.equal(expWinV2.u, 0);
+  assert.equal(expWinV2.rf, refill1Sec);
+
+  // Post-refill climb 0 -> 120 stays in post segment without jumping back to 561
+  const climb1Sec = refill1Sec + 1800; // dt = 4410
+  nowMs = climb1Sec * 1000;
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a', 1300),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctExplicit, {
+        observedAtSec: climb1Sec,
+        refillAtSec: refill1Sec,
+        pts: [[4320, 561], [4380, 0], [4410, 120]],
+        tokens: 130_000,
+        cost: 1.3
+      })]
+    }
+  })).status, 200);
+  pub = await (await request('/api/public/stats')).json();
+  expWin = pub.quotaWindows.series.find((s) => s.a === acctExplicit).w[0];
+  assert.equal(expWin.u, 120);
+  assert.equal(expWin.rf, refill1Sec);
+  assert.deepEqual(expWin.p, [4320, 561, 4380, 0, 4410, 120]);
+
+  // Case 2: Mixed-fleet stale pre-refill replay from old client preserves 0% & updates device tokens/cost
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-new', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctMixed, {
+        observedAtSec: refill1Sec,
+        refillAtSec: refill1Sec,
+        pts: [[4320, 561], [4380, 0]],
+        tokens: 100_000,
+        cost: 1.0
+      })]
+    }
+  })).status, 200);
+
+  // Old client (no refillAtSec, observedAtSec <= refill1Sec, high pre-refill pts, lower plan) replays after refill
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-old', 2500),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctMixed, {
+        plan: 'Google AI Ultra',
+        source: 'rpc',
+        observedAtSec: refill1Sec - 600,
+        pts: [[4320, 561], [4370, 561]],
+        tokens: 250_000,
+        cost: 2.5,
+        messages: 25
+      })]
+    }
+  })).status, 200);
+
+  pub = await (await request('/api/public/stats')).json();
+  const mixedSeries = pub.quotaWindows.series.find((s) => s.a === acctMixed);
+  const mixedWin = mixedSeries.w[0];
+  assert.equal(mixedWin.u, 0);
+  assert.equal(mixedWin.rf, refill1Sec);
+  assert.equal(mixedWin.o, refill1Sec);
+  assert.equal(mixedWin.src, 'oauth');
+  assert.deepEqual(mixedWin.p, [4320, 561, 4380, 0]);
+  assert.equal(mixedSeries.plan, 'Google AI Ultra 5x');
+  assert.deepEqual(mixedWin.m, { 'user-a': [100_000, 1], 'user-b': [250_000, 2.5] });
+  assert.equal(mixedWin.t, 350_000);
+
+  // Case 3: 2nd device seeing 20%o (2.0%) 30m later merges cleanly in BOTH upload orders (even with flushed gap plateau)
+  const devBRefillSec = refill1Sec + 1800; // dt = 4410
+  // Order A: Device A (0% at 10:05 / dt=4380) then Device B (2% at 10:35 / dt=4410 with pre-refill plateau [4395, 561])
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctTwoDevA, {
+        observedAtSec: refill1Sec,
+        refillAtSec: refill1Sec,
+        pts: [[4320, 561], [4380, 0]],
+        tokens: 50_000,
+        cost: 0.5
+      })]
+    }
+  })).status, 200);
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-b', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctTwoDevA, {
+        observedAtSec: devBRefillSec,
+        refillAtSec: devBRefillSec,
+        pts: [[4320, 561], [4395, 561], [4410, 20]],
+        tokens: 30_000,
+        cost: 0.3
+      })]
+    }
+  })).status, 200);
+
+  // Order B (reverse): Device B uploads first, then Device A reports earlier refill at refill1Sec
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-b', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctTwoDevB, {
+        observedAtSec: devBRefillSec,
+        refillAtSec: devBRefillSec,
+        pts: [[4320, 561], [4395, 561], [4410, 20]],
+        tokens: 30_000,
+        cost: 0.3
+      })]
+    }
+  })).status, 200);
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctTwoDevB, {
+        observedAtSec: refill1Sec,
+        refillAtSec: refill1Sec,
+        pts: [[4320, 561], [4380, 0]],
+        tokens: 50_000,
+        cost: 0.5
+      })]
+    }
+  })).status, 200);
+
+  pub = await (await request('/api/public/stats')).json();
+  const winTwoA = pub.quotaWindows.series.find((s) => s.a === acctTwoDevA).w[0];
+  const winTwoB = pub.quotaWindows.series.find((s) => s.a === acctTwoDevB).w[0];
+  assert.equal(winTwoA.u, 20);
+  assert.equal(winTwoA.rf, refill1Sec);
+  assert.deepEqual(winTwoA.p, [4320, 561, 4380, 0, 4410, 20]);
+  assert.equal(winTwoB.u, 20);
+  assert.equal(winTwoB.rf, refill1Sec);
+  assert.deepEqual(winTwoB.p, [4320, 561, 4380, 0, 4410, 20]);
+
+  // Case 4: Implicit server-side refill from fresh client (refillAtSec omitted), small jitter (<5%) & log429 ignored
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a', 1000),
+    quotaWindows: { version: 1, windows: [makeWin(acctImplicit, { observedAtSec: baseSec, pts: [[4320, 561]] })] }
+  })).status, 200);
+
+  // Small jitter <5% (561 -> 520 = -41 tenths) must NOT trigger implicit refill
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-jitter', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctImplicit, { observedAtSec: baseSec + 600, pts: [[4330, 520]] })]
+    }
+  })).status, 200);
+  // log429 must NEVER trigger explicit or implicit refill
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-log429', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctImplicit, {
+        source: 'log429',
+        observedAtSec: baseSec + 1200,
+        refillAtSec: baseSec + 1200,
+        pts: [[4340, 0]]
+      })]
+    }
+  })).status, 200);
+
+  let rowImp = app.archive.readQuotaWindows(nowMs).find((r) => r.accountKey === acctImplicit);
+  assert.equal(rowImp.refillAtSec, 0);
+  assert.equal(rowImp.maxUsedTenths, 561);
+
+  // Fresh client (empty local state -> no refillAtSec) observes 0% with +40s rounding offset (4380.67 min -> rounds to 4381)
+  const implicitObsSec = refill1Sec + 40;
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-fresh', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctImplicit, { observedAtSec: implicitObsSec, pts: [[4380, 0]] })]
+    }
+  })).status, 200);
+
+  // Subsequent normal post-refill climb from fresh client must NOT revert [4381, 0] back to 561!
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-fresh', 1200),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctImplicit, { observedAtSec: implicitObsSec + 1200, pts: [[4401, 80]] })]
+    }
+  })).status, 200);
+
+  pub = await (await request('/api/public/stats')).json();
+  const impWin = pub.quotaWindows.series.find((s) => s.a === acctImplicit).w[0];
+  assert.equal(impWin.rf, implicitObsSec);
+  assert.equal(impWin.u, 80);
+  assert.equal(impWin.p[impWin.p.length - 1], 80);
+  assert.ok(impWin.p.includes(0), `post-refill 0% anchor must survive subsequent upload: ${JSON.stringify(impWin.p)}`);
+
+  // Case 5: 2nd mid-cycle reset in the SAME window + stale 1st-refill replay guard
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctSecondReset, {
+        observedAtSec: refill1Sec + 3600,
+        refillAtSec: refill1Sec,
+        pts: [[4320, 561], [4380, 0], [4440, 400]],
+        tokens: 100_000,
+        cost: 1.0
+      })]
+    }
+  })).status, 200);
+
+  const refill2Sec = refill1Sec + 7200; // dt = 4500
+  nowMs = refill2Sec * 1000;
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-a', 1400),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctSecondReset, {
+        observedAtSec: refill2Sec,
+        refillAtSec: refill2Sec,
+        pts: [[4320, 561], [4380, 0], [4440, 400], [4500, 0]],
+        tokens: 140_000,
+        cost: 1.4
+      })]
+    }
+  })).status, 200);
+
+  // Delayed Device B replays stale 1st-refill snapshot (refill1Sec < refill2Sec, obs <= refill2Sec, used=400 > 0)
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-b-stale', 800),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(acctSecondReset, {
+        observedAtSec: refill1Sec + 3600,
+        refillAtSec: refill1Sec,
+        pts: [[4320, 561], [4380, 0], [4440, 400]],
+        tokens: 80_000,
+        cost: 0.8
+      })]
+    }
+  })).status, 200);
+
+  pub = await (await request('/api/public/stats')).json();
+  const secondResetWin = pub.quotaWindows.series.find((s) => s.a === acctSecondReset).w[0];
+  assert.equal(secondResetWin.rf, refill2Sec);
+  assert.equal(secondResetWin.u, 0);
+  assert.equal(secondResetWin.p[secondResetWin.p.length - 1], 0);
+  assert.deepEqual(secondResetWin.m, { 'user-a': [140_000, 1.4], 'user-b': [80_000, 0.8] });
+
+  // Direct buildPublicQuotaWindows check: 36-point refilled row thins to 32 points preserving peak, 0, and current
+  const directPub = buildPublicQuotaWindows([{
+    provider: 'antigravity',
+    accountKey: acctExplicit,
+    pool: 'gemini_pro',
+    poolLabel: 'Gemini Pro',
+    windowKind: '7d',
+    windowMin: 10080,
+    startSec,
+    resetSec,
+    plan: 'Google AI Ultra 5x',
+    maxUsedTenths: 540, // even if stale peak column were higher, refillAtSec>0 must export lastPtUsed (170)!
+    lastObservedSec: startSec + 740 * 60,
+    refillAtSec: startSec + 400 * 60,
+    source: 'oauth',
+    pts: pts36,
+    devices: {}
+  }]);
+  const directW = directPub.series[0].w[0];
+  assert.equal(directW.u, 170);
+  assert.equal(directW.rf, startSec + 400 * 60);
+  assert.equal(directW.p.length, 64); // 32 pairs
+  assert.equal(directW.p[directW.p.length - 1], 170);
+  // Check exact drop pair [340, 540], [400, 0] survived thinning
+  let foundCorner = false;
+  for (let i = 2; i < directW.p.length; i += 2) {
+    if (directW.p[i - 2] === 340 && directW.p[i - 1] === 540 && directW.p[i] === 400 && directW.p[i + 1] === 0) {
+      foundCorner = true;
+      break;
+    }
+  }
+  assert.equal(foundCorner, true);
+
+  // Case 6: Sub-minute startSec jitter (±25s) across client/server rounding boundaries
+  const jitterNegAcct = 'agy_122500000007';
+  const jitterPosAcct = 'agy_122500000008';
+  const jitterEdgeAcct = 'agy_122500000009';
+  const jitterFreshAcct = 'agy_12250000000a';
+  const jitterRefillSec = startSec + 60040; // (60040 / 60 = 1000.67 -> 1001; (60015 / 60 = 1000.25 -> 1000)
+
+  // 6a. -25s client vs server: server startSec = S + 25, client win.startSec = S,
+  // client sends flushed pre-refill plateau [1000, 561] + post [1001, 0] with origIncomingRefillDtMin = 1001
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-srv-neg', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(jitterNegAcct, {
+        startSec: startSec + 25,
+        resetSec: resetSec + 25,
+        observedAtSec: startSec + 6025,
+        pts: [[100, 561]]
+      })]
+    }
+  })).status, 200);
+  const jitterNegWin = makeWin(jitterNegAcct, {
+    startSec,
+    resetSec,
+    observedAtSec: jitterRefillSec,
+    refillAtSec: jitterRefillSec,
+    pts: [[100, 561], [1000, 561], [1001, 0]]
+  });
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-cli-neg', 1000),
+    quotaWindows: { version: 1, windows: [jitterNegWin] }
+  })).status, 200);
+  // Idempotent repeat of -25s jitter upload
+  assert.equal(
+    app.archive.captureQuotaWindows('user-b', 'dev-cli-neg', { version: 1, windows: [jitterNegWin] }, nowMs).changed,
+    false
+  );
+
+  // 6b. +25s client vs server with >=2 post points: server startSec = S, client win.startSec = S + 25,
+  // client sends [[100, 561], [1000, 0], [1005, 120]] with origIncomingRefillDtMin = 1000 (server refillDtMin = 1001)
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-srv-pos', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(jitterPosAcct, {
+        startSec,
+        resetSec,
+        observedAtSec: startSec + 6000,
+        pts: [[100, 561]]
+      })]
+    }
+  })).status, 200);
+  const jitterPosWin = makeWin(jitterPosAcct, {
+    startSec: startSec + 25,
+    resetSec: resetSec + 25,
+    observedAtSec: jitterRefillSec + 300,
+    refillAtSec: jitterRefillSec,
+    pts: [[100, 561], [1000, 0], [1005, 120]]
+  });
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-cli-pos', 1000),
+    quotaWindows: { version: 1, windows: [jitterPosWin] }
+  })).status, 200);
+  assert.equal(
+    app.archive.captureQuotaWindows('user-b', 'dev-cli-pos', { version: 1, windows: [jitterPosWin] }, nowMs).changed,
+    false
+  );
+
+  // 6c. Jitter nudging client's valid refillAtSec slightly past server startSec -> validated on [win.startSec, win.resetSec] & clamped to server [startSec, resetSec]
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-srv-edge', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(jitterEdgeAcct, {
+        startSec: startSec + 25,
+        resetSec: resetSec + 25,
+        observedAtSec: startSec + 30,
+        pts: [[0, 400]]
+      })]
+    }
+  })).status, 200);
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-cli-edge', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(jitterEdgeAcct, {
+        startSec,
+        resetSec,
+        observedAtSec: startSec + 45,
+        refillAtSec: startSec + 10, // valid in [S, resetSec], 15s before server startSec = S + 25
+        pts: [[0, 0]]
+      })]
+    }
+  })).status, 200);
+
+  // 6d. Fresh post-refill client (refillAtSec omitted) with +25s jitter landing single point at refillDtMin - 1 (1000 vs 1001)
+  assert.equal((await request('/api/ingest', users[0], {
+    ...payload('dev-srv-fresh', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(jitterFreshAcct, {
+        startSec,
+        resetSec,
+        observedAtSec: jitterRefillSec,
+        refillAtSec: jitterRefillSec,
+        pts: [[100, 561], [1001, 0]]
+      })]
+    }
+  })).status, 200);
+  assert.equal((await request('/api/ingest', users[1], {
+    ...payload('dev-fresh-pos', 1000),
+    quotaWindows: {
+      version: 1,
+      windows: [makeWin(jitterFreshAcct, {
+        startSec: startSec + 25,
+        resetSec: resetSec + 25,
+        observedAtSec: jitterRefillSec + 10, // > existingRefillAt, rounds to server dt 1001 while client dt = 1000
+        pts: [[1000, 20]]
+      })]
+    }
+  })).status, 200);
+
+  pub = await (await request('/api/public/stats')).json();
+  const winJitterNeg = pub.quotaWindows.series.find((s) => s.a === jitterNegAcct).w[0];
+  assert.equal(winJitterNeg.u, 0);
+  assert.equal(winJitterNeg.rf, jitterRefillSec);
+  assert.deepEqual(winJitterNeg.p, [100, 561, 1001, 0]);
+
+  const winJitterPos = pub.quotaWindows.series.find((s) => s.a === jitterPosAcct).w[0];
+  assert.equal(winJitterPos.u, 120);
+  assert.equal(winJitterPos.rf, jitterRefillSec);
+  assert.deepEqual(winJitterPos.p, [100, 561, 1001, 0, 1005, 120]);
+
+  const winJitterEdge = pub.quotaWindows.series.find((s) => s.a === jitterEdgeAcct).w[0];
+  assert.equal(winJitterEdge.u, 0);
+  assert.equal(winJitterEdge.rf, startSec + 25);
+  assert.deepEqual(winJitterEdge.p, [0, 0]);
+
+  const winJitterFresh = pub.quotaWindows.series.find((s) => s.a === jitterFreshAcct).w[0];
+  assert.equal(winJitterFresh.u, 20);
+  assert.equal(winJitterFresh.rf, jitterRefillSec);
+  assert.deepEqual(winJitterFresh.p, [100, 561, 1001, 20]);
 });

@@ -53,6 +53,8 @@ const JITTER_TOL_5H_SEC = 300;
 const JITTER_TOL_7D_SEC = 900;
 const MAX_PTS_5H = 20;
 const MAX_PTS_7D = 36;
+const MID_CYCLE_DROP_MIN_TENTHS = 50;
+const MID_CYCLE_ZERO_DROP_MIN_PREV = 20;
 const MAX_WINDOWS_PER_REQ = 128;
 const MAX_ACCOUNTS_PER_REQ = 64;
 const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
@@ -444,7 +446,47 @@ function maxPtsForKind(kind) {
   return kind === '5h' ? MAX_PTS_5H : MAX_PTS_7D;
 }
 
-function normalizePoints(rawPts, windowMin, maxPts) {
+function isMidCycleQuotaDrop(prevUsed, nextUsed) {
+  return Number.isFinite(prevUsed)
+    && Number.isFinite(nextUsed)
+    && nextUsed < prevUsed
+    && ((nextUsed === 0 && prevUsed >= MID_CYCLE_ZERO_DROP_MIN_PREV) || (prevUsed - nextUsed) >= MID_CYCLE_DROP_MIN_TENTHS);
+}
+
+function validRefillSec(raw, startSec, resetSec) {
+  return Number.isSafeInteger(raw) && raw >= startSec && raw <= resetSec ? raw : 0;
+}
+
+function refillDtMinForWindow(startSec, refillAtSec, windowMin) {
+  if (!(refillAtSec > 0) || !Number.isFinite(startSec)) return null;
+  return Math.round(clamp((refillAtSec - startSec) / 60, 0, Math.max(1, Math.round(windowMin)) + 15));
+}
+
+function monoAndPruneSegment(seg) {
+  const mono = new Array(seg.length);
+  let runningMax = -1;
+  for (let i = 0; i < seg.length; i += 1) {
+    const dt = seg[i][0];
+    const u = seg[i][1] > runningMax ? seg[i][1] : runningMax;
+    runningMax = u;
+    mono[i] = [dt, u];
+  }
+  const out = [];
+  for (let i = 0; i < mono.length; i += 1) {
+    if (
+      i > 0
+      && i < mono.length - 1
+      && mono[i - 1][1] === mono[i][1]
+      && mono[i][1] === mono[i + 1][1]
+    ) {
+      continue;
+    }
+    out.push(mono[i]);
+  }
+  return out;
+}
+
+function normalizePoints(rawPts, windowMin, maxPts, refillDtMin = null) {
   if (!Array.isArray(rawPts) || rawPts.length === 0) return [];
   const maxDt = Math.max(1, Math.round(windowMin)) + 15;
   const byDt = new Map();
@@ -462,43 +504,67 @@ function normalizePoints(rawPts, windowMin, maxPts) {
   if (byDt.size === 0) return [];
 
   const sorted = [...byDt.entries()].sort((a, b) => a[0] - b[0]);
-  const mono = new Array(sorted.length);
-  let runningMax = -1;
-  for (let i = 0; i < sorted.length; i += 1) {
-    const dt = sorted[i][0];
-    const u = sorted[i][1] > runningMax ? sorted[i][1] : runningMax;
-    runningMax = u;
-    mono[i] = [dt, u];
-  }
+  const hasRefill = typeof refillDtMin === 'number' && Number.isFinite(refillDtMin);
+  let simplified;
+  let preEndIdx = -1;
+  let postStartIdx = -1;
 
-  const simplified = [];
-  for (let i = 0; i < mono.length; i += 1) {
-    if (
-      i > 0
-      && i < mono.length - 1
-      && mono[i - 1][1] === mono[i][1]
-      && mono[i][1] === mono[i + 1][1]
-    ) {
-      continue;
+  if (hasRefill) {
+    const splitDt = Math.round(clamp(refillDtMin, 0, maxDt));
+    const preRaw = [];
+    const postRaw = [];
+    for (let i = 0; i < sorted.length; i += 1) {
+      if (sorted[i][0] < splitDt) preRaw.push(sorted[i]);
+      else postRaw.push(sorted[i]);
     }
-    simplified.push(mono[i]);
+    if (preRaw.length > 0 && postRaw.length > 0) {
+      const pre = monoAndPruneSegment(preRaw);
+      const post = monoAndPruneSegment(postRaw);
+      preEndIdx = pre.length - 1;
+      postStartIdx = pre.length;
+      simplified = pre.concat(post);
+    } else {
+      simplified = monoAndPruneSegment(sorted);
+    }
+  } else {
+    simplified = monoAndPruneSegment(sorted);
   }
 
   if (simplified.length <= maxPts) return simplified;
 
-  const peakVal = simplified[simplified.length - 1][1];
-  let firstPeakIdx = -1;
-  if (peakVal > simplified[0][1]) {
-    for (let i = 1; i < simplified.length - 1; i += 1) {
-      if (simplified[i][1] === peakVal) {
-        firstPeakIdx = i;
-        break;
+  const lastIdx = simplified.length - 1;
+  const pinnedIdx = new Set([0, lastIdx]);
+  if (preEndIdx >= 0 && postStartIdx > preEndIdx) {
+    if (maxPts >= 4) {
+      pinnedIdx.add(preEndIdx);
+      pinnedIdx.add(postStartIdx);
+    } else if (maxPts >= 3) {
+      pinnedIdx.add(postStartIdx);
+    }
+    const postPeakVal = simplified[lastIdx][1];
+    if (maxPts >= 5 && postPeakVal > simplified[postStartIdx][1]) {
+      for (let i = postStartIdx + 1; i < lastIdx; i += 1) {
+        if (simplified[i][1] === postPeakVal) {
+          pinnedIdx.add(i);
+          break;
+        }
+      }
+    }
+  } else {
+    const peakVal = simplified[lastIdx][1];
+    if (peakVal > simplified[0][1]) {
+      for (let i = 1; i < lastIdx; i += 1) {
+        if (simplified[i][1] === peakVal) {
+          pinnedIdx.add(i);
+          break;
+        }
       }
     }
   }
+
   const keep = simplified.map((pt, idx) => ({
     pt,
-    pinned: idx === 0 || idx === simplified.length - 1 || idx === firstPeakIdx
+    pinned: pinnedIdx.has(idx)
   }));
 
   while (keep.length > maxPts) {
@@ -649,6 +715,7 @@ function findOrCreateFileWindow(fileWindows, pool, poolLabel, kind, windowMin, r
     plan: '',
     firstObservedSec: 0,
     observedAtSec: 0,
+    refillAtSec: 0,
     pts: [],
     tokens: 0,
     messages: 0,
@@ -658,7 +725,7 @@ function findOrCreateFileWindow(fileWindows, pool, poolLabel, kind, windowMin, r
   return created;
 }
 
-function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRlHint = null) {
+function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRlHint = null, winTrack = null) {
   const hasTok = lineBuf.includes(MARKER_TOKEN_COUNT);
   const hasMeta = !hasTok && lineBuf.includes(MARKER_SESSION_META);
   const hasTurn = !hasTok && !hasMeta && lineBuf.includes(MARKER_TURN_CONTEXT);
@@ -872,7 +939,43 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRl
     const startSec = w.resetSec - w.windowMin * 60;
     const dtMin = Math.round(clamp((evSec - startSec) / 60, 0, w.windowMin + 15));
     const usedTenths = Math.round(clamp(usedPct, 0, 100) * 10);
-    w.pts.push([dtMin, usedTenths]);
+    const curRefillSec = validRefillSec(w.refillAtSec, startSec, w.resetSec);
+    const curRefillDtMin = refillDtMinForWindow(startSec, curRefillSec, w.windowMin);
+    let tr = winTrack ? winTrack.get(w) : null;
+    if (!tr) {
+      let maxDt = -1;
+      let segMaxUsed = -1;
+      for (let i = 0; i < w.pts.length; i += 1) {
+        const pt = w.pts[i];
+        if (pt[0] > maxDt) maxDt = pt[0];
+        if ((curRefillDtMin === null || pt[0] >= curRefillDtMin) && pt[1] > segMaxUsed) {
+          segMaxUsed = pt[1];
+        }
+      }
+      tr = { maxDt, segMaxUsed };
+      if (winTrack) winTrack.set(w, tr);
+    }
+    if (
+      tr.segMaxUsed >= 0
+      && evSec > (w.observedAtSec || 0)
+      && dtMin >= tr.maxDt
+      && isMidCycleQuotaDrop(tr.segMaxUsed, usedTenths)
+    ) {
+      const refillAtSec = Math.floor(clamp(evSec, startSec, w.resetSec));
+      const nextRefillDtMin = refillDtMinForWindow(startSec, refillAtSec, w.windowMin);
+      const postDt = Math.round(clamp(Math.max(dtMin, nextRefillDtMin), 0, w.windowMin + 15));
+      w.pts = w.pts.filter((pt) => pt[0] < nextRefillDtMin);
+      w.refillAtSec = refillAtSec;
+      w.pts.push([postDt, usedTenths]);
+      tr.maxDt = postDt;
+      tr.segMaxUsed = usedTenths;
+    } else if (!(curRefillDtMin !== null && evSec < curRefillSec && dtMin >= curRefillDtMin)) {
+      w.pts.push([dtMin, usedTenths]);
+      if (dtMin > tr.maxDt) tr.maxDt = dtMin;
+      if ((curRefillDtMin === null || dtMin >= curRefillDtMin) && usedTenths > tr.segMaxUsed) {
+        tr.segMaxUsed = usedTenths;
+      }
+    }
     if (!w.firstObservedSec || evSec < w.firstObservedSec) w.firstObservedSec = evSec;
     if (evSec > w.observedAtSec) w.observedAtSec = evSec;
     if (deltaTokens > 0) {
@@ -922,6 +1025,7 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
 
   let fd;
   const dayRlHint = {};
+  const winTrack = new Map();
   try {
     fd = fs.openSync(fp, 'r');
     let filePos = startOffset;
@@ -946,13 +1050,13 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
             const totalLen = carry.length + segLen;
             if (totalLen >= CODEX_MIN_LINE_BYTES && totalLen <= CODEX_MAX_LINE_BYTES) {
               const joined = Buffer.concat([carry, readBuf.subarray(lineStart, nl)], totalLen);
-              processCodexLine(joined, fileState, nowSec, cutoffSec, timeZone, dayRlHint);
+              processCodexLine(joined, fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack);
             }
           }
           carry = null;
           carryOversized = false;
         } else if (segLen >= CODEX_MIN_LINE_BYTES && segLen <= CODEX_MAX_LINE_BYTES) {
-          processCodexLine(readBuf.subarray(lineStart, nl), fileState, nowSec, cutoffSec, timeZone, dayRlHint);
+          processCodexLine(readBuf.subarray(lineStart, nl), fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack);
         }
 
         lastCompleteOffset = filePos + nl + 1;
@@ -987,7 +1091,7 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
         validTail = true;
       } catch {}
       if (validTail) {
-        processCodexLine(carry, fileState, nowSec, cutoffSec, timeZone, dayRlHint);
+        processCodexLine(carry, fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack);
         lastCompleteOffset = filePos;
       }
     }
@@ -997,7 +1101,11 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
         delete fileState.windows[k];
         continue;
       }
-      w.pts = normalizePoints(w.pts, w.windowMin, maxPtsForKind(w.kind));
+      const wStartSec = w.resetSec - w.windowMin * 60;
+      const wRefillSec = validRefillSec(w.refillAtSec, wStartSec, w.resetSec);
+      const wRefillDtMin = refillDtMinForWindow(wStartSec, wRefillSec, w.windowMin);
+      w.refillAtSec = wRefillSec;
+      w.pts = normalizePoints(w.pts, w.windowMin, maxPtsForKind(w.kind), wRefillDtMin);
       if (w.pts.length === 0) delete fileState.windows[k];
     }
 
@@ -1454,6 +1562,8 @@ function scanCodexQuotaWindows(options = {}) {
       if (!list) { list = []; grouped.set(groupKey, list); }
       list.push({
         accountKey: acctKey,
+        hasExplicitAccount: CODEX_KEY_RE.test(fileEntry.accountKey || ''),
+        createdSec: fileEntry.createdSec || 0,
         hint,
         pool: w.pool,
         poolLabel: w.poolLabel || 'Codex',
@@ -1461,7 +1571,9 @@ function scanCodexQuotaWindows(options = {}) {
         windowMin: w.windowMin,
         resetSec: w.resetSec,
         plan: w.plan || defaultPlan,
+        firstObservedSec: w.firstObservedSec || w.observedAtSec || 0,
         observedAtSec: w.observedAtSec || 0,
+        refillAtSec: Number.isSafeInteger(w.refillAtSec) && w.refillAtSec > 0 ? w.refillAtSec : 0,
         pts: w.pts,
         tokens: w.tokens || 0,
         messages: w.messages || 0,
@@ -1503,15 +1615,95 @@ function scanCodexQuotaWindows(options = {}) {
       const canonResetSec = cluster.anchorResetSec;
       const windowMin = first.windowMin;
       const canonStartSec = canonResetSec - windowMin * 60;
+      const maxDt = Math.max(1, Math.round(windowMin)) + 15;
       let observedAtSec = 0;
       let plan = '';
       let poolLabel = first.poolLabel;
       let tokens = 0;
       let messages = 0;
       const perDay = {};
+
+      const itemViews = items.map((item) => {
+        const itemStartSec = item.resetSec - windowMin * 60;
+        const shiftMin = Math.round((itemStartSec - canonStartSec) / 60);
+        const origRefillSec = validRefillSec(item.refillAtSec, itemStartSec, item.resetSec);
+        const origRefillDtMin = refillDtMinForWindow(itemStartSec, origRefillSec, windowMin);
+        const canonRefillSec = origRefillSec > 0 ? Math.floor(clamp(origRefillSec, canonStartSec, canonResetSec)) : 0;
+        const canonRefillDtMin = refillDtMinForWindow(canonStartSec, canonRefillSec, windowMin);
+        const shiftedPts = item.pts.map(([dt, u]) => {
+          const isPost = origRefillDtMin !== null && dt >= origRefillDtMin;
+          let sdt = Math.round(clamp(dt + shiftMin, 0, maxDt));
+          if (isPost && canonRefillDtMin !== null && sdt < canonRefillDtMin) sdt = canonRefillDtMin;
+          return { dt: sdt, u, isPre: origRefillDtMin !== null && dt < origRefillDtMin, isPost };
+        });
+        return { item, shiftedPts, refillAtSec: canonRefillSec, refillDtMin: canonRefillDtMin };
+      });
+
+      let clusterRefillAtSec = 0;
+      const refillViews = itemViews
+        .filter((v) => v.refillAtSec > 0)
+        .sort((a, b) => a.refillAtSec - b.refillAtSec);
+      if (refillViews.length > 0) {
+        clusterRefillAtSec = refillViews[0].refillAtSec;
+        for (let r = 1; r < refillViews.length; r += 1) {
+          const rv = refillViews[r];
+          if (rv.refillAtSec <= clusterRefillAtSec) continue;
+          const curDt = refillDtMinForWindow(canonStartSec, clusterRefillAtSec, windowMin);
+          const nextDt = rv.refillDtMin;
+          let prevPostMax = -1;
+          for (const iv of itemViews) {
+            for (const pt of iv.shiftedPts) {
+              if (pt.isPre) continue;
+              if (pt.dt >= curDt && pt.dt < nextDt && pt.u > prevPostMax) prevPostMax = pt.u;
+            }
+          }
+          let nextPostStart = Infinity;
+          for (const pt of rv.shiftedPts) {
+            if (pt.isPost && pt.u < nextPostStart) nextPostStart = pt.u;
+          }
+          if (prevPostMax >= 0 && Number.isFinite(nextPostStart) && isMidCycleQuotaDrop(prevPostMax, nextPostStart)) {
+            clusterRefillAtSec = rv.refillAtSec;
+          }
+        }
+      }
+
+      const byCreated = itemViews
+        .slice()
+        .sort((a, b) => (a.item.createdSec - b.item.createdSec) || (a.item.firstObservedSec - b.item.firstObservedSec));
+      let runningObsSec = 0;
+      let runningMaxDt = -1;
+      let runningPeakUsed = -1;
+      for (const iv of byCreated) {
+        if (
+          iv.refillAtSec === 0
+          && iv.item.hasExplicitAccount
+          && iv.item.createdSec > 0
+          && runningObsSec > 0
+          && iv.item.createdSec > runningObsSec
+          && iv.item.firstObservedSec > runningObsSec
+          && iv.shiftedPts.length > 0
+        ) {
+          const firstPt = iv.shiftedPts[0];
+          if (firstPt.dt >= runningMaxDt && runningPeakUsed >= 0 && isMidCycleQuotaDrop(runningPeakUsed, firstPt.u)) {
+            clusterRefillAtSec = Math.floor(clamp(iv.item.firstObservedSec, canonStartSec, canonResetSec));
+            runningPeakUsed = -1;
+          }
+        }
+        const effRefillDt = refillDtMinForWindow(canonStartSec, clusterRefillAtSec, windowMin);
+        if (iv.item.observedAtSec > runningObsSec) runningObsSec = iv.item.observedAtSec;
+        for (const pt of iv.shiftedPts) {
+          if (pt.isPre) continue;
+          if (effRefillDt !== null && pt.dt < effRefillDt) continue;
+          if (pt.dt > runningMaxDt) runningMaxDt = pt.dt;
+          if (pt.u > runningPeakUsed) runningPeakUsed = pt.u;
+        }
+      }
+
+      const clusterRefillDtMin = refillDtMinForWindow(canonStartSec, clusterRefillAtSec, windowMin);
       const combinedPts = [];
 
-      for (const item of items) {
+      for (const iv of itemViews) {
+        const { item } = iv;
         if (item.observedAtSec >= observedAtSec) {
           observedAtSec = item.observedAtSec;
           if (item.plan) plan = item.plan;
@@ -1521,10 +1713,17 @@ function scanCodexQuotaWindows(options = {}) {
         if (item.poolLabel) poolLabel = item.poolLabel;
         tokens += item.tokens;
         messages += item.messages;
-        const itemStartSec = item.resetSec - windowMin * 60;
-        const shiftMin = Math.round((itemStartSec - canonStartSec) / 60);
-        for (const [dt, u] of item.pts) {
-          combinedPts.push([dt + shiftMin, u]);
+        const itemIsPostCluster = clusterRefillAtSec > 0 && iv.refillAtSec === 0 && item.firstObservedSec >= clusterRefillAtSec;
+        for (const pt of iv.shiftedPts) {
+          let dt = pt.dt;
+          if (clusterRefillDtMin !== null) {
+            if (pt.isPre && dt >= clusterRefillDtMin) continue;
+            if (iv.refillAtSec === 0 && item.observedAtSec <= clusterRefillAtSec && dt >= clusterRefillDtMin) continue;
+            if ((pt.isPost && iv.refillAtSec >= clusterRefillAtSec) || itemIsPostCluster) {
+              if (dt < clusterRefillDtMin) dt = clusterRefillDtMin;
+            }
+          }
+          combinedPts.push([dt, pt.u]);
         }
         for (const [d, b] of Object.entries(item.perDay)) {
           let cur = perDay[d];
@@ -1534,7 +1733,7 @@ function scanCodexQuotaWindows(options = {}) {
         }
       }
 
-      const pts = normalizePoints(combinedPts, windowMin, maxPtsForKind(first.kind));
+      const pts = normalizePoints(combinedPts, windowMin, maxPtsForKind(first.kind), clusterRefillDtMin);
       if (pts.length === 0) continue;
 
       const kindTotals = dayTotalsByKind[first.kind];
@@ -1547,7 +1746,7 @@ function scanCodexQuotaWindows(options = {}) {
 
       const finalObsSec = observedAtSec || canonStartSec;
       recordAccount(first.accountKey, first.hint, plan, finalObsSec);
-      mergedWindows.push({
+      const winObj = {
         provider: 'codex',
         accountKey: first.accountKey,
         pool: first.pool,
@@ -1564,7 +1763,9 @@ function scanCodexQuotaWindows(options = {}) {
         cost: 0,
         messages: Math.max(0, Math.round(messages)),
         _perDay: perDay
-      });
+      };
+      if (clusterRefillAtSec > 0) winObj.refillAtSec = clusterRefillAtSec;
+      mergedWindows.push(winObj);
     }
   }
 
@@ -2281,6 +2482,7 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
       plan: obs.plan || nextPlan || '',
       source: obs.source,
       observedAtSec: obs.observedAtSec || nowSec,
+      refillAtSec: 0,
       pts: [[dtMin, usedTenths]],
       pendingFlatDtMin: null
     });
@@ -2292,6 +2494,13 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
   const usedTenths = Math.round(clamp(obs.usedTenths, 0, 1000));
   const incomingPrio = SOURCE_PRIORITY[obs.source] || 0;
   const existingPrio = SOURCE_PRIORITY[target.source] || 0;
+  const obsSec = Number.isFinite(Number(obs.observedAtSec)) && Number(obs.observedAtSec) > 0
+    ? Math.floor(Number(obs.observedAtSec))
+    : nowSec;
+  const existingObsSec = Number.isFinite(Number(target.observedAtSec)) && Number(target.observedAtSec) > 0
+    ? Math.floor(Number(target.observedAtSec))
+    : 0;
+  const existingRefillSec = validRefillSec(target.refillAtSec, target.startSec, target.resetSec);
 
   if (incomingPrio > existingPrio) {
     target.source = obs.source;
@@ -2312,10 +2521,41 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
 
   const lastPt = target.pts.length > 0 ? target.pts[target.pts.length - 1] : null;
   if (lastPt && dtMin >= lastPt[0] && usedTenths <= lastPt[1]) {
+    const isGenuineRefill = usedTenths < lastPt[1]
+      && obs.source !== 'log429'
+      && (obsSec > existingObsSec || (obsSec === existingObsSec && dtMin > lastPt[0]))
+      && (incomingPrio >= existingPrio || (obsSec - existingObsSec) >= 300)
+      && isMidCycleQuotaDrop(lastPt[1], usedTenths);
+
+    if (isGenuineRefill) {
+      const refillAtSec = Math.floor(clamp(obsSec, target.startSec, target.resetSec));
+      const refillDtMin = refillDtMinForWindow(target.startSec, refillAtSec, target.windowMin);
+      const postDt = Math.round(clamp(Math.max(dtMin, refillDtMin), 0, target.windowMin + 15));
+      const nextPts = target.pts.filter((pt) => pt[0] < refillDtMin);
+      if (
+        typeof target.pendingFlatDtMin === 'number'
+        && target.pendingFlatDtMin > lastPt[0]
+        && target.pendingFlatDtMin < refillDtMin
+      ) {
+        nextPts.push([target.pendingFlatDtMin, lastPt[1]]);
+      }
+      target.pendingFlatDtMin = null;
+      nextPts.push([postDt, usedTenths]);
+      target.refillAtSec = refillAtSec;
+      target.pts = normalizePoints(nextPts, target.windowMin, maxPtsForKind(target.kind), refillDtMin);
+      target.observedAtSec = Math.max(existingObsSec, obsSec);
+      return true;
+    }
+
     if (dtMin > lastPt[0] && (target.pendingFlatDtMin === null || dtMin > target.pendingFlatDtMin)) {
       target.pendingFlatDtMin = dtMin;
       dirty = true;
     }
+    return dirty;
+  }
+
+  const existingRefillDtMin = refillDtMinForWindow(target.startSec, existingRefillSec, target.windowMin);
+  if (existingRefillDtMin !== null && obsSec < existingRefillSec && dtMin >= existingRefillDtMin) {
     return dirty;
   }
 
@@ -2325,13 +2565,13 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
     target.pendingFlatDtMin = null;
   }
   nextPts.push([dtMin, usedTenths]);
-  const normalized = normalizePoints(nextPts, target.windowMin, maxPtsForKind(target.kind));
+  const normalized = normalizePoints(nextPts, target.windowMin, maxPtsForKind(target.kind), existingRefillDtMin);
   if (JSON.stringify(normalized) !== JSON.stringify(target.pts)) {
     target.pts = normalized;
-    target.observedAtSec = Math.max(target.observedAtSec || 0, obs.observedAtSec || nowSec);
+    target.observedAtSec = Math.max(existingObsSec, obsSec);
     dirty = true;
-  } else if (obs.observedAtSec > (target.observedAtSec || 0) && incomingPrio > existingPrio) {
-    target.observedAtSec = obs.observedAtSec;
+  } else if (obsSec > existingObsSec && incomingPrio > existingPrio) {
+    target.observedAtSec = obsSec;
     dirty = true;
   }
   return dirty;
@@ -3394,7 +3634,8 @@ async function collectAgyQuotaWindows(options = {}) {
         prevOut.planSec = resolvedPlanSec;
       }
     }
-    windows.push({
+    const refillAtSec = validRefillSec(w.refillAtSec, w.startSec, w.resetSec);
+    const winOut = {
       provider: 'antigravity',
       accountKey: w.accountKey,
       pool: w.pool,
@@ -3410,7 +3651,9 @@ async function collectAgyQuotaWindows(options = {}) {
       tokens: 0,
       cost: 0,
       messages: 0
-    });
+    };
+    if (refillAtSec > 0) winOut.refillAtSec = refillAtSec;
+    windows.push(winOut);
   }
   const accounts = {};
   for (const [key, meta] of acctBuild.entries()) {
@@ -3456,7 +3699,9 @@ function sanitizeWindow(w, nowSec) {
   if (!Number.isFinite(startSec) || !Number.isFinite(resetSec) || startSec >= resetSec) return null;
   if (resetSec < nowSec - 65 * 86400 || resetSec > nowSec + FUTURE_MAX_SEC) return null;
 
-  const pts = normalizePoints(w.pts, windowMin, maxPtsForKind(w.kind));
+  const refillAtSec = validRefillSec(w.refillAtSec, startSec, resetSec);
+  const refillDtMin = refillDtMinForWindow(startSec, refillAtSec, windowMin);
+  const pts = normalizePoints(w.pts, windowMin, maxPtsForKind(w.kind), refillDtMin);
   if (pts.length === 0) return null;
 
   const observedAtSec = Math.floor(Number(w.observedAtSec) || startSec);
@@ -3464,7 +3709,7 @@ function sanitizeWindow(w, nowSec) {
   const cost = roundCost(Number(w.cost) || 0);
   const messages = Number.isFinite(Number(w.messages)) ? Math.max(0, Math.round(Number(w.messages))) : 0;
 
-  return {
+  const out = {
     provider: w.provider,
     accountKey: w.accountKey,
     pool: w.pool,
@@ -3481,6 +3726,8 @@ function sanitizeWindow(w, nowSec) {
     cost,
     messages
   };
+  if (refillAtSec > 0) out.refillAtSec = refillAtSec;
+  return out;
 }
 
 function windowIdentityKey(w) {
@@ -3498,7 +3745,8 @@ function hashWindowEntry(w, accountHint = '', accountPlan = '') {
     w.tokens,
     w.cost,
     w.messages,
-    accountHint || ''
+    accountHint || '',
+    w.refillAtSec || 0
   ];
   if (accountPlan && accountPlan !== w.plan) fields.push(accountPlan);
   return crypto.createHash('sha256').update(JSON.stringify(fields)).digest('base64url').slice(0, 16);
@@ -3665,6 +3913,9 @@ module.exports = {
   classifyAgyModelPool,
   matchesAgyPool,
   normalizePoints,
+  MID_CYCLE_DROP_MIN_TENTHS,
+  MID_CYCLE_ZERO_DROP_MIN_PREV,
+  isMidCycleQuotaDrop,
   parseDurationSec,
   parseLog429File,
   readCodexAuth,
