@@ -1218,7 +1218,11 @@ test('readDesktopHubDescriptors, callDesktopHubRpc, and probeDesktopHubIdentity 
  fs.writeFileSync(path.join(daemonDir, 'hub_55554.json'), JSON.stringify({ pid: process.pid, httpPort: 55554, csrfToken: 'short-token' }));
  fs.writeFileSync(path.join(daemonDir, 'hub_55555.json'), JSON.stringify({ pid: process.pid, httpPort: 55555, csrfToken: token1, pad: 'x'.repeat(4200) }));
  fs.writeFileSync(path.join(daemonDir, 'other.json'), JSON.stringify({ pid: process.pid, httpPort: 55556, csrfToken: token1 }));
- fs.symlinkSync(hub1Path, path.join(daemonDir, 'hub_55557.json'));
+ try {
+  fs.symlinkSync(hub1Path, path.join(daemonDir, 'hub_55557.json'));
+ } catch (err) {
+  if (process.platform !== 'win32' || (err?.code !== 'EPERM' && err?.code !== 'EACCES')) throw err;
+ }
 
  const tOld = Math.floor(Date.now() / 1000) - 600;
  const tNew = Math.floor(Date.now() / 1000) - 60;
