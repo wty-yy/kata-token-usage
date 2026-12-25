@@ -232,13 +232,13 @@ const bytes = (value) => {
 };
 const LABELS = { antigravity: 'Antigravity', codex: 'Codex CLI', claude: 'Claude Code', opencode: 'OpenCode', cursor: 'Cursor', openclaw: 'OpenClaw', copilot: 'Copilot', gemini: 'Gemini CLI', grok: 'Grok Build', commandcode: 'Command Code' };
 const PALETTES = {
-  Blue: ['#1a1f28', '#17345e', '#1f539e', '#2f7df0', '#69a8ff'],
-  Green: ['#1a1f28', '#133d27', '#1c663b', '#279e54', '#52d681'],
-  Teal: ['#1a1f28', '#133e42', '#1a6f73', '#23a6a8', '#5cd6d1'],
-  Purple: ['#1a1f28', '#3c2b5c', '#5e4096', '#865fd1', '#b492f0'],
-  Pink: ['#1a1f28', '#52293c', '#8b3b5d', '#cc5e87', '#ee97b6'],
-  Orange: ['#1a1f28', '#573619', '#94571c', '#d48631', '#f3ba69'],
-  Monochrome: ['#1a1f28', '#39404d', '#626b7b', '#939dac', '#cfd6e2']
+  Blue: ['#1b263b', '#1b3a66', '#2158a8', '#3b82f6', '#7db8ff'],
+  Green: ['#1b263b', '#133d27', '#1c663b', '#279e54', '#52d681'],
+  Teal: ['#1b263b', '#133e42', '#1a6f73', '#23a6a8', '#5cd6d1'],
+  Purple: ['#1b263b', '#3c2b5c', '#5e4096', '#865fd1', '#b492f0'],
+  Pink: ['#1b263b', '#52293c', '#8b3b5d', '#cc5e87', '#ee97b6'],
+  Orange: ['#1b263b', '#573619', '#94571c', '#d48631', '#f3ba69'],
+  Monochrome: ['#1b263b', '#334155', '#5a6b82', '#94a3b8', '#cbd5e1']
 };
 const LIGHT_PALETTES = {
   Blue: ['#ebedf2', '#cfe2ff', '#8ab8fc', '#3b82f6', '#1d4ed8'],
@@ -1479,7 +1479,7 @@ const accountTooltipTitle = (id) => {
   return formatAccountTitleWithPlan(accountAlias(id), accountProvider(id), accountPlanTag(id));
 };
 const accountColor = (id) => {
-  if (id === 'unattributed') return '#737e90';
+  if (id === 'unattributed') return '#7c8ea6';
   if (accountIndexById.has(id)) return USER_COLORS[accountIndexById.get(id) % USER_COLORS.length];
   return color(id);
 };
@@ -2042,8 +2042,8 @@ function selectHeatDayInPlace(nextDay) {
   state.day = nextDay;
   if (prevDay === nextDay) return;
   const light = state.theme === 'light';
-  const selStroke = light ? '#1d4ed8' : '#dbeafe';
-  const idleStroke = light ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.06)';
+  const selStroke = light ? '#1d4ed8' : '#e0f2fe';
+  const idleStroke = light ? 'rgba(15,23,42,0.12)' : 'rgba(148,163,184,0.16)';
   if (heat3dScene) {
     for (const bar of heat3dScene.bars) {
       if (bar.date === prevDay || bar.date === nextDay) {
@@ -2145,8 +2145,8 @@ function renderHeat() {
     baseEl.setAttribute('class', 'heat-3d-base');
     const bars = [];
     const light = state.theme === 'light';
-    const selStroke = light ? '#1d4ed8' : '#dbeafe';
-    const idleStroke = light ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.06)';
+    const selStroke = light ? '#1d4ed8' : '#e0f2fe';
+    const idleStroke = light ? 'rgba(15,23,42,0.12)' : 'rgba(148,163,184,0.16)';
     for (let index = 0; index < days.length; index++) {
       const date = days[index];
       const outside = date < start || date > end;
@@ -2214,7 +2214,7 @@ function renderHeat() {
 function categories(source, total) {
   const read = source.cacheReadTokens || 0, write = source.cacheWriteTokens || 0, output = source.outputTokens || 0;
   const unknown = source.unclassifiedTokens ?? (state.data?.schemaVersion === 2 ? 0 : Math.max(0, total - read - write - output));
-  return [['Input', Math.max(0, total - read - write - output - unknown), '#38b7bb'], ['Output', output, '#9177df'], ['Cache read', read, '#3694ff'], ['Cache write', write, '#ebaa64'], ['Unclassified', unknown, '#737e90']];
+  return [['Input', Math.max(0, total - read - write - output - unknown), '#38b7bb'], ['Output', output, '#9177df'], ['Cache read', read, '#3694ff'], ['Cache write', write, '#ebaa64'], ['Unclassified', unknown, '#7c8ea6']];
 }
 
 function cacheHit(tokens, cached, output, unknown = 0, available = true) {
@@ -2241,7 +2241,12 @@ function renderDay() {
     ? users().map((user) => ({ ...user, tokens: row.perUser?.[user.id]?.tokens || 0 })).filter((user) => user.tokens > 0).sort((a, b) => b.tokens - a.tokens)
     : [];
   $('day-users-section').hidden = state.user !== 'all' || activeDayUsers.length === 0;
-  $('day-users').innerHTML = activeDayUsers.map((user) => `<div class="breakdown-row"><i class="color-dot" style="background:${userColor(user.id)}"></i><span class="row-name">${esc(user.name)}</span><span class="row-value" title="${exact(user.tokens)}">${compact(user.tokens)}</span></div>`).join('');
+  $('day-users').innerHTML = activeDayUsers.map((user) => {
+    const userHtml = user.id && userById.has(user.id)
+      ? `<button type="button" class="user-jump-link day-user-jump" data-user="${esc(user.id)}" title="${esc(userJumpTitle(user.name))}"><i class="color-dot" style="background:${userColor(user.id)}"></i><span class="row-name">${esc(user.name)}</span></button>`
+      : `<i class="color-dot" style="background:${userColor(user.id)}"></i><span class="row-name">${esc(user.name)}</span>`;
+    return `<div class="breakdown-row">${userHtml}<span class="row-value" title="${exact(user.tokens)}">${compact(user.tokens)}</span></div>`;
+  }).join('');
   const section = (map, heading) => Object.keys(map).length ? `<div class="breakdown-label">${t(heading)}${heading === 'Models' ? `<span>${t('Cache hit')}</span>` : ''}</div>` + Object.entries(map).filter(([, value]) => value.tokens > 0).sort((a, b) => b[1].tokens - a[1].tokens).slice(0, 6).map(([label, value]) => {
     const rate = cacheText(value.tokens, value.cacheReadTokens || 0, value.outputTokens || 0, isV2 ? (value.unclassifiedTokens ?? 0) : (value.unclassifiedTokens ?? value.tokens));
     return `<div class="breakdown-row"><i class="color-dot" style="background:${color(label)}"></i><span class="row-name" title="${esc(label)}">${esc(LABELS[label] || label)}</span><span class="row-value">${compact(value.tokens)}</span>${heading === 'Models' ? `<span class="cache-rate" title="${esc(rate.title)}">${rate.label}</span>` : ''}</div>`;
@@ -2753,7 +2758,7 @@ function renderDetails() {
   $('tool-tags').innerHTML = Object.keys(all.clients).map((label) => `<span>${esc(label)}</span>`).join('') || '<span>' + t('No data yet') + '</span>';
   const mix = categories(current, current.totalTokens); let start = 0;
   const donut = $('mix-donut');
-  donut.style.background = current.totalTokens ? `conic-gradient(${mix.map(([, value, fill]) => { const old = start; start += value / current.totalTokens * 100; return `${fill} ${old}% ${start}%`; }).join(',')})` : state.theme === 'light' ? '#e5e9f0' : '#1b2029';
+  donut.style.background = current.totalTokens ? `conic-gradient(${mix.map(([, value, fill]) => { const old = start; start += value / current.totalTokens * 100; return `${fill} ${old}% ${start}%`; }).join(',')})` : state.theme === 'light' ? '#e5e9f0' : '#1e293b';
   const donutKey = `${state.user}|${state.device}|${state.period}|${current.totalTokens}`;
   if (donutKey !== lastDonutKey && !reducedMotion() && current.totalTokens > 0) {
     if (donut.classList.contains('is-animating')) {
@@ -3561,9 +3566,9 @@ function renderShareDonut(report, { animate = true } = {}) {
         start += val / total * 100;
         stops.push(`${m.color} ${old.toFixed(3)}% ${start.toFixed(3)}%`);
       }
-      donut.style.background = stops.length ? `conic-gradient(${stops.join(',')})` : (state.theme === 'light' ? '#e5e9f0' : '#1b2029');
+      donut.style.background = stops.length ? `conic-gradient(${stops.join(',')})` : (state.theme === 'light' ? '#e5e9f0' : '#1e293b');
     } else {
-      donut.style.background = state.theme === 'light' ? '#e5e9f0' : '#1b2029';
+      donut.style.background = state.theme === 'light' ? '#e5e9f0' : '#1e293b';
     }
     const donutKey = `${state.shareScope}|${report.month}|${state.shareClient}|${state.shareMetric}|${selBand ? selBand.cycleKey : 'month'}|${total}`;
     if (animate && donutKey !== lastShareDonutKey && !reducedMotion() && total > 0) {
@@ -7615,7 +7620,7 @@ refreshUploads();
 function translatePage() {
   document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
   document.documentElement.dataset.theme = state.theme;
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', state.theme === 'light' ? '#f3f5f8' : '#0b0d10');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', state.theme === 'light' ? '#f3f5f8' : '#0b0f17');
   document.querySelectorAll('[data-i18n]').forEach((element) => { element.textContent = t(element.dataset.i18n); });
   document.querySelectorAll('[data-i18n-title]').forEach((element) => { element.title = t(element.dataset.i18nTitle); });
   $('language-toggle').textContent = state.lang === 'zh' ? 'EN' : '中文';
