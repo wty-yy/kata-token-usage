@@ -209,6 +209,13 @@ const ZH = {
   "Invert": "反选",
   "Observed": "观测于",
   "Mid-cycle reset": "中途重置于",
+  "Mid-cycle reset segment": "中途重置",
+  "Early reset": "提前重置",
+  "Pre-reset": "重置前",
+  "Reset early at": "提前重置于",
+  "Prior cycle": "原周期",
+  "Reset": "重置",
+  "Planned": "原定",
   "Stale": "旧",
   "ago": "前",
   "Stale quota reading; usage may have changed since observation": "配额数据已陈旧，期间可能已有新消耗"
@@ -241,13 +248,13 @@ const PALETTES = {
   Monochrome: ['#1b263b', '#334155', '#5a6b82', '#94a3b8', '#cbd5e1']
 };
 const LIGHT_PALETTES = {
-  Blue: ['#ebedf2', '#cfe2ff', '#8ab8fc', '#3b82f6', '#1d4ed8'],
-  Green: ['#ebedf2', '#ccefd9', '#7ad99f', '#22a559', '#15713b'],
-  Teal: ['#ebedf2', '#cbeeed', '#74d1cf', '#1f9ea1', '#11696e'],
-  Purple: ['#ebedf2', '#e2d7fa', '#b79cf4', '#7e56d9', '#522fa8'],
-  Pink: ['#ebedf2', '#f9d5e2', '#ec9ab8', '#d24d7f', '#9a2856'],
-  Orange: ['#ebedf2', '#fde2c4', '#f4b572', '#d97724', '#9a4a10'],
-  Monochrome: ['#ebedf2', '#cfd5df', '#9aa3b2', '#5f6b7c', '#242c38']
+  Blue: ['#e8edf4', '#bfdbfe', '#60a5fa', '#2563eb', '#1e40af'],
+  Green: ['#e8edf4', '#ccefd9', '#7ad99f', '#22a559', '#15713b'],
+  Teal: ['#e8edf4', '#cbeeed', '#74d1cf', '#1f9ea1', '#11696e'],
+  Purple: ['#e8edf4', '#e2d7fa', '#b79cf4', '#7e56d9', '#522fa8'],
+  Pink: ['#e8edf4', '#f9d5e2', '#ec9ab8', '#d24d7f', '#9a2856'],
+  Orange: ['#e8edf4', '#fde2c4', '#f4b572', '#d97724', '#9a4a10'],
+  Monochrome: ['#e8edf4', '#cbd5e1', '#94a3b8', '#475569', '#1e293b']
 };
 const ICON_SUN = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.3M8 13.2v1.3M1.5 8h1.3M13.2 8h1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M12.6 3.4l-.9.9M4.3 11.7l-.9.9"/></svg>';
 const ICON_MOON = '<svg aria-hidden="true" class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.5 5.5 0 1 0 7.4 7.4Z"/></svg>';
@@ -2042,8 +2049,8 @@ function selectHeatDayInPlace(nextDay) {
   state.day = nextDay;
   if (prevDay === nextDay) return;
   const light = state.theme === 'light';
-  const selStroke = light ? '#1d4ed8' : '#e0f2fe';
-  const idleStroke = light ? 'rgba(15,23,42,0.12)' : 'rgba(148,163,184,0.16)';
+  const selStroke = light ? '#0f172a' : '#e0f2fe';
+  const idleStroke = light ? 'rgba(15,23,42,0.14)' : 'rgba(148,163,184,0.16)';
   if (heat3dScene) {
     for (const bar of heat3dScene.bars) {
       if (bar.date === prevDay || bar.date === nextDay) {
@@ -2145,8 +2152,8 @@ function renderHeat() {
     baseEl.setAttribute('class', 'heat-3d-base');
     const bars = [];
     const light = state.theme === 'light';
-    const selStroke = light ? '#1d4ed8' : '#e0f2fe';
-    const idleStroke = light ? 'rgba(15,23,42,0.12)' : 'rgba(148,163,184,0.16)';
+    const selStroke = light ? '#0f172a' : '#e0f2fe';
+    const idleStroke = light ? 'rgba(15,23,42,0.14)' : 'rgba(148,163,184,0.16)';
     for (let index = 0; index < days.length; index++) {
       const date = days[index];
       const outside = date < start || date > end;
@@ -2758,7 +2765,7 @@ function renderDetails() {
   $('tool-tags').innerHTML = Object.keys(all.clients).map((label) => `<span>${esc(label)}</span>`).join('') || '<span>' + t('No data yet') + '</span>';
   const mix = categories(current, current.totalTokens); let start = 0;
   const donut = $('mix-donut');
-  donut.style.background = current.totalTokens ? `conic-gradient(${mix.map(([, value, fill]) => { const old = start; start += value / current.totalTokens * 100; return `${fill} ${old}% ${start}%`; }).join(',')})` : state.theme === 'light' ? '#e5e9f0' : '#1e293b';
+  donut.style.background = current.totalTokens ? `conic-gradient(${mix.map(([, value, fill]) => { const old = start; start += value / current.totalTokens * 100; return `${fill} ${old}% ${start}%`; }).join(',')})` : state.theme === 'light' ? '#e2e8f0' : '#1e293b';
   const donutKey = `${state.user}|${state.device}|${state.period}|${current.totalTokens}`;
   if (donutKey !== lastDonutKey && !reducedMotion() && current.totalTokens > 0) {
     if (donut.classList.contains('is-animating')) {
@@ -3566,9 +3573,9 @@ function renderShareDonut(report, { animate = true } = {}) {
         start += val / total * 100;
         stops.push(`${m.color} ${old.toFixed(3)}% ${start.toFixed(3)}%`);
       }
-      donut.style.background = stops.length ? `conic-gradient(${stops.join(',')})` : (state.theme === 'light' ? '#e5e9f0' : '#1e293b');
+      donut.style.background = stops.length ? `conic-gradient(${stops.join(',')})` : (state.theme === 'light' ? '#e2e8f0' : '#1e293b');
     } else {
-      donut.style.background = state.theme === 'light' ? '#e5e9f0' : '#1e293b';
+      donut.style.background = state.theme === 'light' ? '#e2e8f0' : '#1e293b';
     }
     const donutKey = `${state.shareScope}|${report.month}|${state.shareClient}|${state.shareMetric}|${selBand ? selBand.cycleKey : 'month'}|${total}`;
     if (animate && donutKey !== lastShareDonutKey && !reducedMotion() && total > 0) {
@@ -3595,12 +3602,19 @@ function renderShareDonut(report, { animate = true } = {}) {
       const clampedRange = slice.firstDate && slice.lastDate
         ? (slice.firstDate === slice.lastDate ? fmtMd(slice.firstDate) : `${fmtMd(slice.firstDate)}–${fmtMd(slice.lastDate)}`)
         : '';
+      const endTipPart = formatQuotaBandEndMeta(selBand);
+      const kindTipLead = selBand.bandKind === 'refill'
+        ? (state.lang === 'zh' ? t('Mid-cycle reset segment') : 'Mid-cycle reset')
+        : (selBand.bandKind === 'early-reset' ? t('Early reset') : t('Reset cycle'));
       const cycleTip = state.lang === 'zh'
-        ? `重置周期 ${selBand.rangeLabel}（${clampedRange ? `月内 ${clampedRange} · ${slice.dayCount}天` : '月内 0 天'} · ${t('Reset at')} ${selBand.resetLabel}）`
-        : `Reset cycle ${selBand.rangeLabel} (${clampedRange ? `in month ${clampedRange} · ${slice.dayCount}d` : '0 days in month'} · ${t('Reset at')} ${selBand.resetLabel})`;
+        ? `${kindTipLead} ${selBand.rangeLabel}（${clampedRange ? `月内 ${clampedRange} · ${slice.dayCount}天` : '月内 0 天'} · ${endTipPart}）`
+        : `${kindTipLead} ${selBand.rangeLabel} (${clampedRange ? `in month ${clampedRange} · ${slice.dayCount}d` : '0 days in month'} · ${endTipPart})`;
+      const pillText = selBand.isRefillSegment
+        ? `${t('Reset')} ${selBand.rangeLabel}`
+        : selBand.rangeLabel;
       metaEl.classList.add('is-cycle-active');
       metaEl.removeAttribute('title');
-      metaEl.innerHTML = `<span class="share-donut-cycle-pill" title="${esc(cycleTip)}">${esc(selBand.rangeLabel)}</span>`
+      metaEl.innerHTML = `<span class="share-donut-cycle-pill${selBand.isRefillSegment ? ' is-refill' : ''}" title="${esc(cycleTip)}">${esc(pillText)}</span>`
         + `<button type="button" class="share-donut-cycle-reset" data-share-cycle="" title="${esc(t('Reset to full month'))}">${esc(t('Show full month'))}</button>`;
     } else {
       metaEl.classList.add('is-cycle-active');
@@ -4256,6 +4270,45 @@ function formatQuotaObservedText(obsIso, obsAgeStr) {
 function formatQuotaRefillText(refillSec) {
   if (!Number.isFinite(refillSec) || refillSec <= 0) return '';
   return `${t('Mid-cycle reset')} ${formatQuotaIsoDateTime(refillSec)}`;
+}
+
+function formatQuotaEarlyResetText(resetSec) {
+  if (!Number.isFinite(resetSec) || resetSec <= 0) return '';
+  return `${t('Reset early at')} ${formatQuotaIsoDateTime(resetSec)}`;
+}
+
+function formatQuotaBandEndMeta(band) {
+  if (!band) return '';
+  if (band.isInterrupted) {
+    if (band.bandKind === 'pre-refill') {
+      return state.lang === 'zh'
+        ? `${band.resetLabel} ${t('Mid-cycle reset segment')}`
+        : `Mid-cycle reset ${band.resetLabel}`;
+    }
+    if (band.plannedResetLabel) {
+      return state.lang === 'zh'
+        ? `${band.resetLabel} ${t('Early reset')}，${t('Planned')} ${band.plannedResetLabel}`
+        : `Early reset ${band.resetLabel}, planned ${band.plannedResetLabel}`;
+    }
+    return state.lang === 'zh'
+      ? `${band.resetLabel} ${t('Early reset')}`
+      : `Early reset ${band.resetLabel}`;
+  }
+  return `${t('Reset at')} ${band.resetLabel}`;
+}
+
+function extractPreRefillUsedTenths(points, startSec, refillSec) {
+  if (!Array.isArray(points) || points.length < 2) return null;
+  const refillDtMin = Math.max(0, Math.round((refillSec - startSec) / 60));
+  let peak = null;
+  for (let i = 0; i + 1 < points.length; i += 2) {
+    const dt = Number(points[i]);
+    const u = Number(points[i + 1]);
+    if (Number.isFinite(dt) && Number.isFinite(u) && dt < refillDtMin) {
+      peak = peak === null ? u : Math.max(peak, u);
+    }
+  }
+  return peak;
 }
 
 function accountHasUsageAfterDate(accountId, obsDate) {
@@ -5178,9 +5231,10 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
   const firstDayStartSec = dayStarts[0];
   const lastDayEndSec = dayEnds[n - 1];
 
-  // Anchor-first backward greedy selection of strictly non-overlapping observed 7d windows
+  // Anchor-first backward greedy selection of non-overlapping observed 7d windows
+  // with early-reset preservation (>= 12h predecessor) and mid-cycle refill splitting.
   const OBS_JITTER_SEC = 3600;
-  const MAX_PROJ_SLOTS = 120;
+  const MIN_EARLY_RESET_SPAN_SEC = 12 * 3600;
   const selectedObs = [];
   for (let i = obsList.length - 1; i >= 0; i--) {
     const obs = obsList[i];
@@ -5188,45 +5242,117 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
     const oStart = Number.isFinite(obs.s) && obs.s > 0 && obs.s < oReset
       ? obs.s
       : oReset - QUOTA_7D_PERIOD_SEC;
+    const baseEntry = {
+      startSec: oStart,
+      resetSec: oReset,
+      plannedResetSec: oReset,
+      origResetSec: oReset,
+      cycleKey: String(oReset),
+      peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
+      observed: Number.isFinite(obs.u),
+      observedAtSec: Number.isFinite(obs.o) && obs.o > 0 ? obs.o : 0,
+      refillAtSec: Number.isFinite(obs.rf) && obs.rf > 0 ? obs.rf : 0,
+      points: Array.isArray(obs.p) ? obs.p : null,
+      bandKind: 'normal',
+      isRefillSegment: false,
+      isInterrupted: false,
+      hasRefillStartDivider: false,
+      earlyResetAtSec: 0,
+      truncatedByResetSec: 0,
+      officialTokens: obs.t || 0,
+      officialCost: obs.c || 0,
+      officialMembers: obs.m || null,
+      src: obs.src || 'oauth'
+    };
     if (selectedObs.length === 0) {
-      selectedObs.push({
-        startSec: oStart,
-        resetSec: oReset,
-        peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
-        observed: true,
-        observedAtSec: Number.isFinite(obs.o) && obs.o > 0 ? obs.o : 0,
-        refillAtSec: Number.isFinite(obs.rf) && obs.rf > 0 ? obs.rf : 0,
-        officialTokens: obs.t || 0,
-        officialCost: obs.c || 0,
-        officialMembers: obs.m || null,
-        src: obs.src || 'oauth'
-      });
+      selectedObs.push(baseEntry);
       continue;
     }
-    const nextStart = selectedObs[selectedObs.length - 1].startSec;
+    const next = selectedObs[selectedObs.length - 1];
+    const nextStart = next.startSec;
     if (oReset <= nextStart + OBS_JITTER_SEC) {
       const clampedReset = Math.min(oReset, nextStart);
       if (oStart < clampedReset) {
         selectedObs.push({
-          startSec: oStart,
+          ...baseEntry,
           resetSec: clampedReset,
-          peakUsedTenths: Number.isFinite(obs.u) ? obs.u : null,
-          observed: true,
-          observedAtSec: Number.isFinite(obs.o) && obs.o > 0 ? obs.o : 0,
-          refillAtSec: Number.isFinite(obs.rf) && obs.rf > 0 ? obs.rf : 0,
-          officialTokens: obs.t || 0,
-          officialCost: obs.c || 0,
-          officialMembers: obs.m || null,
-          src: obs.src || 'oauth'
+          cycleKey: String(clampedReset)
         });
       }
+    } else if (oStart < nextStart - MIN_EARLY_RESET_SPAN_SEC) {
+      next.bandKind = 'early-reset';
+      next.isRefillSegment = true;
+      next.hasRefillStartDivider = true;
+      next.earlyResetAtSec = nextStart;
+      selectedObs.push({
+        ...baseEntry,
+        resetSec: nextStart,
+        plannedResetSec: oReset,
+        truncatedByResetSec: nextStart,
+        cycleKey: `${oReset}:trunc:${nextStart}`,
+        bandKind: 'interrupted',
+        isInterrupted: true
+      });
     }
   }
   selectedObs.reverse();
 
+  // Split same-resetSec mid-cycle official resets (obs.rf > 0) into pre-refill & refill sub-bands
+  const expandedObs = [];
+  for (const seg of selectedObs) {
+    const rf = seg.refillAtSec;
+    if (rf > seg.startSec + 60 && rf < seg.resetSec - 60) {
+      const origReset = seg.origResetSec || seg.plannedResetSec || seg.resetSec;
+      const preUsedTenths = extractPreRefillUsedTenths(seg.points, seg.startSec, rf);
+      expandedObs.push({
+        ...seg,
+        startSec: seg.startSec,
+        resetSec: rf,
+        plannedResetSec: origReset,
+        cycleKey: `${origReset}:pre:${rf}`,
+        peakUsedTenths: preUsedTenths,
+        observed: preUsedTenths !== null,
+        observedAtSec: rf,
+        refillAtSec: rf,
+        bandKind: 'pre-refill',
+        isRefillSegment: false,
+        isInterrupted: true,
+        hasRefillStartDivider: Boolean(seg.hasRefillStartDivider),
+        earlyResetAtSec: seg.earlyResetAtSec || 0,
+        truncatedByResetSec: 0,
+        points: null
+      });
+      expandedObs.push({
+        ...seg,
+        startSec: rf,
+        resetSec: seg.resetSec,
+        plannedResetSec: origReset,
+        cycleKey: seg.isInterrupted ? `${origReset}:refill:${rf}:trunc:${seg.resetSec}` : `${origReset}:refill:${rf}`,
+        peakUsedTenths: seg.peakUsedTenths,
+        observed: seg.observed,
+        observedAtSec: seg.observedAtSec,
+        refillAtSec: rf,
+        bandKind: 'refill',
+        isRefillSegment: true,
+        isInterrupted: Boolean(seg.isInterrupted),
+        hasRefillStartDivider: true,
+        earlyResetAtSec: 0,
+        truncatedByResetSec: seg.truncatedByResetSec || 0,
+        points: null
+      });
+    } else {
+      const validRf = rf > seg.startSec && rf < seg.resetSec ? rf : 0;
+      expandedObs.push({
+        ...seg,
+        refillAtSec: validRf,
+        points: null
+      });
+    }
+  }
+
   // Only emit observed 7d windows overlapping the visible chart range (no projected bands without records)
   const rawBands = [];
-  for (const b of selectedObs) {
+  for (const b of expandedObs) {
     if (b.startSec < lastDayEndSec && b.resetSec > firstDayStartSec) {
       rawBands.push(b);
     }
@@ -5315,7 +5441,8 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
       }
     }
 
-    if (xWidth <= 0.5 && dayCount === 0) continue;
+    const hasVisibleResetStart = Boolean(b.isRefillSegment && b.startSec >= firstDayStartSec && b.startSec < lastDayEndSec);
+    if (!hasVisibleResetStart && xWidth <= 0.5 && dayCount === 0) continue;
 
     const peakPct = b.observed && b.peakUsedTenths !== null
       ? Math.max(0, Math.min(100, b.peakUsedTenths / 10))
@@ -5323,29 +5450,41 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
     const remPct = peakPct !== null
       ? Math.max(0, Math.min(100, 100 - peakPct))
       : null;
-    const isCurrent = b.startSec <= nowSec && nowSec < b.resetSec;
+    const isCurrent = !b.isInterrupted && b.startSec <= nowSec && nowSec < b.resetSec;
     const obsInfo = evaluateQuotaObservation(series.a || '', '7d', b.observedAtSec, nowSec);
     const isStale = isCurrent && obsInfo.isStale;
+    const startDateStr = formatQuotaShortDate(b.startSec);
+    const resetDateStr = formatQuotaShortDate(b.resetSec);
+    const sameDay = startDateStr === resetDateStr;
+    const rangeLabel = sameDay
+      ? `${startDateStr} ${formatQuotaClock(b.startSec)}–${formatQuotaClock(b.resetSec)}`
+      : `${startDateStr}–${resetDateStr}`;
+    const shortRangeLabel = sameDay ? startDateStr : rangeLabel;
+    const hasPlannedReset = Number.isFinite(b.plannedResetSec) && b.plannedResetSec > 0 && b.plannedResetSec !== b.resetSec;
+    const startMargin = b.hasRefillStartDivider ? 0.5 : 2;
 
     bands.push({
       ...b,
-      cycleKey: String(b.resetSec),
+      cycleKey: b.cycleKey || String(b.resetSec),
       x1,
       x2,
       xStart,
       xWidth,
       xStartRaw: x1Raw,
       xResetRaw: x2Raw,
-      hasStartDivider: x1Raw > plotLeft + 2 && x1Raw < plotRight - 2,
+      hasStartDivider: x1Raw > plotLeft + startMargin && x1Raw < plotRight - startMargin,
       hasResetDivider: x2Raw > plotLeft + 2 && x2Raw < plotRight - 2,
       value: totalValue,
       tokens: totalTokens,
       cost: totalCost,
       dayCount,
       bySeries,
-      rangeLabel: `${formatQuotaShortDate(b.startSec)}–${formatQuotaShortDate(b.resetSec)}`,
-      resetLabel: `${formatQuotaShortDate(b.resetSec)} ${formatQuotaClock(b.resetSec)}`,
+      rangeLabel,
+      shortRangeLabel,
+      resetLabel: `${resetDateStr} ${formatQuotaClock(b.resetSec)}`,
       resetFullLabel: formatQuotaIsoDateTime(b.resetSec),
+      plannedResetLabel: hasPlannedReset ? `${formatQuotaShortDate(b.plannedResetSec)} ${formatQuotaClock(b.plannedResetSec)}` : '',
+      plannedResetFullLabel: hasPlannedReset ? formatQuotaIsoDateTime(b.plannedResetSec) : '',
       isCurrent,
       isStale,
       observedAtSec: obsInfo.observedSec,
@@ -5358,6 +5497,55 @@ function buildQuotaCycleBands(series, dates, rows, visibleSet, metric, timeZone,
       peakPct,
       remPct
     });
+  }
+
+  // Ensure edge-clipped special reset segments near/after latest day noon keep a crisp visible band & dashed divider
+  const minRefillPx = Math.min(plotWidth * 0.25, Math.min(10, Math.max(8, plotWidth * 0.012)));
+  for (let i = 0; i < bands.length; i++) {
+    const cur = bands[i];
+    if (!cur.isRefillSegment || !cur.hasRefillStartDivider || cur.xWidth >= minRefillPx) continue;
+    const prev = i > 0 ? bands[i - 1] : null;
+    if (!newest && cur.xStart + cur.xWidth >= plotRight - 0.5) {
+      let splitX = Math.max(plotLeft + 2, plotRight - minRefillPx);
+      if (prev && prev.xStart + prev.xWidth > splitX && prev.xStart < plotRight - 2) {
+        splitX = Math.max(splitX, prev.xStart + 2);
+      }
+      if (splitX < plotRight - 1) {
+        cur.x1 = splitX;
+        cur.x2 = plotRight;
+        cur.xStart = splitX;
+        cur.xWidth = plotRight - splitX;
+        cur.xStartRaw = splitX;
+        cur.hasStartDivider = splitX > plotLeft + 1 && splitX < plotRight - 1;
+        if (prev && prev.xStart < splitX && prev.xStart + prev.xWidth > splitX) {
+          prev.x2 = splitX;
+          prev.xWidth = splitX - prev.xStart;
+          prev.xResetRaw = splitX;
+          prev.hasResetDivider = cur.hasStartDivider;
+        }
+      }
+    } else if (newest && cur.xStart <= plotLeft + 0.5) {
+      let splitX = Math.min(plotRight - 2, plotLeft + minRefillPx);
+      const prevRight = prev ? prev.xStart + prev.xWidth : 0;
+      if (prev && prev.xStart < splitX && prevRight > plotLeft + 2) {
+        splitX = Math.min(splitX, prevRight - 2);
+      }
+      if (splitX > plotLeft + 1) {
+        cur.x1 = splitX;
+        cur.x2 = plotLeft;
+        cur.xStart = plotLeft;
+        cur.xWidth = splitX - plotLeft;
+        cur.xStartRaw = splitX;
+        cur.hasStartDivider = splitX > plotLeft + 1 && splitX < plotRight - 1;
+        if (prev && prev.xStart < splitX && prevRight > splitX) {
+          prev.x2 = splitX;
+          prev.xStart = splitX;
+          prev.xWidth = prevRight - splitX;
+          prev.xResetRaw = splitX;
+          prev.hasResetDivider = cur.hasStartDivider;
+        }
+      }
+    }
   }
 
   return bands;
@@ -5387,40 +5575,56 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
   let headers = '';
   let dividers = '';
   let hitRects = '';
-  const seenDividerXs = [];
+  const dividerList = [];
   const labelCandidates = [];
 
-  const pushDivider = (xRaw, isCurrent) => {
-    if (seenDividerXs.some((prev) => Math.abs(prev - xRaw) < 2)) return;
-    seenDividerXs.push(xRaw);
-    const xStr = xRaw.toFixed(1);
-    dividers += `<line class="quota-band-divider${isCurrent ? ' is-current' : ''}" x1="${xStr}" x2="${xStr}" y1="${bandTop}" y2="${bottom}"/>`;
+  const pushDivider = (xRaw, { isCurrent = false, isRefill = false } = {}) => {
+    const existing = dividerList.find((d) => Math.abs(d.xRaw - xRaw) < 2);
+    if (existing) {
+      if (isCurrent) existing.isCurrent = true;
+      if (isRefill) existing.isRefill = true;
+      return;
+    }
+    dividerList.push({ xRaw, isCurrent, isRefill });
   };
 
   for (let i = 0; i < bands.length; i++) {
     const b = bands[i];
     const isSel = Boolean(selectedKey && b.cycleKey === selectedKey);
-    const cls = `quota-band ${i % 2 === 0 ? 'is-even' : 'is-odd'}${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}`;
+    const isRefill = Boolean(b.isRefillSegment);
+    const cls = `quota-band ${i % 2 === 0 ? 'is-even' : 'is-odd'}${b.isCurrent ? ' is-current' : ''}${isRefill ? ' is-refill' : ''}${isSel ? ' is-selected' : ''}`;
     rects += `<rect class="${cls}" data-cycle-key="${esc(b.cycleKey)}" x="${b.xStart.toFixed(1)}" y="${bandTop}" width="${b.xWidth.toFixed(1)}" height="${bandH}"/>`;
-    const hdrCls = `quota-band-header${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}`;
+    const hdrCls = `quota-band-header${b.isCurrent ? ' is-current' : ''}${isRefill ? ' is-refill' : ''}${isSel ? ' is-selected' : ''}`;
     const hdrW = Math.max(0, b.xWidth - 1);
     const hdrH = Math.max(0, headerH - 0.5);
     headers += `<rect class="${hdrCls}" data-cycle-header="${esc(b.cycleKey)}" x="${(b.xStart + 0.5).toFixed(1)}" y="${(bandTop + 0.5).toFixed(1)}" width="${hdrW.toFixed(1)}" height="${hdrH.toFixed(1)}"/>`;
-    if (b.hasStartDivider) pushDivider(b.xStartRaw, b.isCurrent);
-    if (b.hasResetDivider) pushDivider(b.xResetRaw, b.isCurrent);
+    if (b.hasStartDivider) pushDivider(b.xStartRaw, { isCurrent: b.isCurrent, isRefill: Boolean(b.hasRefillStartDivider) });
+    if (b.hasResetDivider) pushDivider(b.xResetRaw, { isCurrent: b.isCurrent, isRefill: false });
     if (b.xWidth >= 26) {
       labelCandidates.push({ b, isSel });
     }
-    if (interactiveKind && b.xWidth >= 2) {
+    if (interactiveKind && (b.xWidth >= 2 || (isRefill && (b.xWidth > 0.5 || b.dayCount > 0)))) {
       const valText = isCost ? money(b.cost) : compact(b.tokens);
       const isBandStale = Boolean(b.isCurrent && b.isStale);
       const staleSuffix = isBandStale && b.staleShortTag ? ` ${b.staleShortTag}` : '';
       const remPart = b.remPct !== null
         ? (state.lang === 'zh' ? ` · 剩 ${Math.round(b.remPct)}%${staleSuffix}` : ` · ${Math.round(b.remPct)}% left${staleSuffix}`)
         : '';
-      const refillPart = b.refillAtSec > 0
-        ? ` · ${formatQuotaRefillText(b.refillAtSec)}`
-        : '';
+      const endMeta = b.isInterrupted ? formatQuotaBandEndMeta(b) : '';
+      let leadLabel = b.rangeLabel;
+      let eventPart = '';
+      if (b.bandKind === 'refill') {
+        const tag = state.lang === 'zh' ? t('Mid-cycle reset segment') : 'Mid-cycle reset';
+        leadLabel = `${tag} · ${b.rangeLabel}${endMeta ? ` (${endMeta})` : ''}`;
+        if (b.refillAtSec > 0) eventPart = ` · ${formatQuotaRefillText(b.refillAtSec)}`;
+      } else if (b.bandKind === 'early-reset') {
+        leadLabel = `${t('Early reset')} · ${b.rangeLabel}${endMeta ? ` (${endMeta})` : ''}`;
+        if (b.earlyResetAtSec > 0) eventPart = ` · ${formatQuotaEarlyResetText(b.earlyResetAtSec)}`;
+      } else if (b.bandKind === 'pre-refill' || b.bandKind === 'interrupted') {
+        leadLabel = `${t('Prior cycle')} (${endMeta}) · ${b.rangeLabel}`;
+      } else if (b.refillAtSec > 0) {
+        eventPart = ` · ${formatQuotaRefillText(b.refillAtSec)}`;
+      }
       const obsPart = b.observedAtSec > 0
         ? ` · ${b.isCurrent ? formatQuotaObservedText(b.obsIso, b.obsAgeStr) : `${t('Observed')} ${b.obsIso}`}`
         : '';
@@ -5430,7 +5634,7 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
       const actionHint = interactiveKind === 'share'
         ? (state.lang === 'zh' ? '点击筛选该周期占比分布' : 'Click to filter share breakdown')
         : (state.lang === 'zh' ? '点击查看该周期明细' : 'Click to inspect cycle details');
-      const tip = `${b.rangeLabel}${remPart}${refillPart}${obsPart}${staleWarnPart} · ${valText} · ${actionHint}`;
+      const tip = `${leadLabel}${remPart}${eventPart}${obsPart}${staleWarnPart} · ${valText} · ${actionHint}`;
       const minHitW = 18;
       let hitX = b.xStart;
       let hitW = b.xWidth;
@@ -5443,9 +5647,16 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
     }
   }
 
+  for (const d of dividerList) {
+    const xStr = d.xRaw.toFixed(1);
+    const divCls = `quota-band-divider${d.isCurrent ? ' is-current' : ''}${d.isRefill ? ' is-refill' : ''}`;
+    dividers += `<line class="${divCls}" x1="${xStr}" x2="${xStr}" y1="${bandTop}" y2="${bottom}"/>`;
+  }
+
   labelCandidates.sort((a, b) => {
     if (a.isSel !== b.isSel) return a.isSel ? -1 : 1;
     if (a.b.isCurrent !== b.b.isCurrent) return a.b.isCurrent ? -1 : 1;
+    if (Boolean(a.b.isRefillSegment) !== Boolean(b.b.isRefillSegment)) return a.b.isRefillSegment ? -1 : 1;
     return b.b.xWidth - a.b.xWidth;
   });
 
@@ -5459,10 +5670,29 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
       ? ((state.lang === 'zh' ? `剩 ${roundedRem}%` : `${roundedRem}% left`) + (isBandStale && b.staleShortTag ? ` ${b.staleShortTag}` : ''))
       : '';
     const remShort = roundedRem !== null ? `${roundedRem}%` : '';
+    const refillPrefix = b.isRefillSegment ? `${t('Reset')} ` : '';
+    const rangeSegsWithPrefix = refillPrefix
+      ? [{ text: refillPrefix, cls: 'quota-band-refill-tag' }, { text: b.rangeLabel, cls: 'quota-band-label-range' }]
+      : null;
+    const shortRange = b.shortRangeLabel && b.shortRangeLabel !== b.rangeLabel ? b.shortRangeLabel : '';
 
     // Each option is an array of lines; each line is an array of { text, cls } segments
     const options = [];
     if (remLong) {
+      if (rangeSegsWithPrefix) {
+        options.push([
+          rangeSegsWithPrefix,
+          [{ text: remLong, cls: `quota-band-rem${toneCls}` }, { text: ' · ', cls: 'quota-band-sep' }, { text: valText, cls: 'quota-band-val' }]
+        ]);
+        options.push([
+          rangeSegsWithPrefix,
+          [{ text: remShort, cls: `quota-band-rem${toneCls}` }, { text: ' · ', cls: 'quota-band-sep' }, { text: valText, cls: 'quota-band-val' }]
+        ]);
+        options.push([
+          rangeSegsWithPrefix,
+          [{ text: remLong, cls: `quota-band-rem${toneCls}` }]
+        ]);
+      }
       options.push([
         [{ text: b.rangeLabel, cls: 'quota-band-label-range' }],
         [{ text: remLong, cls: `quota-band-rem${toneCls}` }, { text: ' · ', cls: 'quota-band-sep' }, { text: valText, cls: 'quota-band-val' }]
@@ -5475,6 +5705,12 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
         [{ text: b.rangeLabel, cls: 'quota-band-label-range' }],
         [{ text: remLong, cls: `quota-band-rem${toneCls}` }]
       ]);
+      if (shortRange) {
+        options.push([
+          [{ text: shortRange, cls: 'quota-band-label-range' }],
+          [{ text: remLong, cls: `quota-band-rem${toneCls}` }]
+        ]);
+      }
       options.push([
         [{ text: remLong, cls: `quota-band-rem${toneCls}` }],
         [{ text: valText, cls: 'quota-band-val' }]
@@ -5487,6 +5723,15 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
         [{ text: remShort, cls: `quota-band-rem${toneCls}` }]
       ]);
     } else {
+      if (rangeSegsWithPrefix) {
+        options.push([
+          rangeSegsWithPrefix,
+          [{ text: valText, cls: 'quota-band-val' }]
+        ]);
+        options.push([
+          rangeSegsWithPrefix
+        ]);
+      }
       options.push([
         [{ text: b.rangeLabel, cls: 'quota-band-label-range' }],
         [{ text: valText, cls: 'quota-band-val' }]
@@ -5494,6 +5739,11 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
       options.push([
         [{ text: b.rangeLabel, cls: 'quota-band-label-range' }]
       ]);
+      if (shortRange) {
+        options.push([
+          [{ text: shortRange, cls: 'quota-band-label-range' }]
+        ]);
+      }
       options.push([
         [{ text: valText, cls: 'quota-band-val' }]
       ]);
@@ -5516,7 +5766,7 @@ function renderQuotaBandsSvg(bands, selectedKey, bandTop, bottom, plotLeft = 50,
   placedLabels.sort((a, b) => a.cx - b.cx);
   let labels = '';
   for (const { b, isSel, cx, lines } of placedLabels) {
-    const lblCls = `quota-band-label${b.isCurrent ? ' is-current' : ''}${isSel ? ' is-selected' : ''}`;
+    const lblCls = `quota-band-label${b.isCurrent ? ' is-current' : ''}${b.isRefillSegment ? ' is-refill' : ''}${isSel ? ' is-selected' : ''}`;
     const cxStr = cx.toFixed(1);
     const renderSegs = (segs) => segs.map((s) => `<tspan class="${s.cls}">${esc(s.text)}</tspan>`).join('');
     if (lines.length === 2) {
@@ -5538,7 +5788,17 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
   if (!band) return '';
   const isCost = metric === 'cost';
   const dataAttr = kind === 'share' ? 'data-share-cycle' : 'data-usage-cycle';
-  const resetPart = `(${t('Reset at')} ${band.resetLabel})`;
+  const resetPart = `(${formatQuotaBandEndMeta(band)})`;
+  let refillBadgeHtml = '';
+  if (band.isRefillSegment) {
+    const refillBadgeLabel = band.bandKind === 'early-reset'
+      ? t('Early reset')
+      : (state.lang === 'zh' ? t('Mid-cycle reset segment') : 'Mid-cycle reset');
+    const refillBadgeTitle = band.bandKind === 'early-reset'
+      ? (band.earlyResetAtSec > 0 ? formatQuotaEarlyResetText(band.earlyResetAtSec) : '')
+      : (band.refillAtSec > 0 ? formatQuotaRefillText(band.refillAtSec) : '');
+    refillBadgeHtml = `<span class="quota-cycle-detail-refill"${refillBadgeTitle ? ` title="${esc(refillBadgeTitle)}"` : ''}>${esc(refillBadgeLabel)}</span>`;
+  }
   const isBandStale = Boolean(band.isCurrent && band.isStale);
   const remLabel = band.remPct !== null
     ? ((state.lang === 'zh'
@@ -5551,8 +5811,14 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
     remTitleParts.push(state.lang === 'zh'
       ? `${t('Remaining')} ${band.remPct.toFixed(1)}% / ${t('Used')} ${band.peakPct.toFixed(1)}%`
       : `${band.remPct.toFixed(1)}% ${t('Remaining').toLowerCase()} / ${t('Used')} ${band.peakPct.toFixed(1)}%`);
+    if (band.bandKind === 'early-reset' && band.earlyResetAtSec > 0) {
+      remTitleParts.push(formatQuotaEarlyResetText(band.earlyResetAtSec));
+    }
     if (band.refillAtSec > 0) {
       remTitleParts.push(formatQuotaRefillText(band.refillAtSec));
+    }
+    if (band.isInterrupted && band.truncatedByResetSec > 0 && band.plannedResetFullLabel) {
+      remTitleParts.push(`${t('Planned')} ${band.plannedResetFullLabel}`);
     }
     if (band.observedAtSec > 0) {
       remTitleParts.push(band.isCurrent
@@ -5564,9 +5830,10 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
     }
   }
   const remTitle = remTitleParts.join(' · ');
+  const fallbackMutedLabel = band.bandKind === 'pre-refill' ? t('Pre-reset') : t('Projected');
   const srcPart = band.remPct !== null
     ? `<span class="quota-cycle-detail-badge quota-tone-${quotaTone(band.peakPct)}${isBandStale ? ' is-stale' : ''}" title="${esc(remTitle)}">${esc(remLabel)}</span>`
-    : `<span class="quota-cycle-detail-muted">${esc(t('Projected'))}</span>`;
+    : `<span class="quota-cycle-detail-muted">${esc(fallbackMutedLabel)}</span>`;
   const totalLead = state.lang === 'zh' ? '共' : t('Total');
   const totalPrimary = isCost ? money(band.cost) : compact(band.tokens);
   const totalSecondary = isCost ? compact(band.tokens) : money(band.cost);
@@ -5631,6 +5898,7 @@ function buildCycleDetailHtml(band, kind, metric, seriesLabelFn, seriesColorFn) 
     `<span class="quota-cycle-detail-member"><i class="color-dot" style="background:${seriesColorFn(id)}"></i><span>${esc(seriesLabelFn(id))}</span><b>${pct}%</b></span>`
   )).join('') + (extra > 0 ? `<span class="quota-cycle-detail-muted">+${extra}</span>` : '');
   return `<div class="quota-cycle-detail-main">`
+    + refillBadgeHtml
     + `<strong class="quota-cycle-detail-range">${esc(band.rangeLabel)}</strong>`
     + `<span class="quota-cycle-detail-muted">${esc(resetPart)}</span>`
     + `<span class="quota-cycle-detail-sep">·</span>${srcPart}`
@@ -6174,7 +6442,16 @@ function tooltipCycleRowHtml(bands, dateStr) {
   const pctPart = b.remPct !== null
     ? (state.lang === 'zh' ? ` (剩 ${Math.round(b.remPct)}%${staleMark})` : ` (${Math.round(b.remPct)}% left${staleMark})`)
     : '';
-  return `<div class="chart-tooltip-cycle"><span>${esc(t('Reset cycle'))} ${esc(b.rangeLabel)}${esc(pctPart)}</span></div>`;
+  let kindTag = '';
+  if (b.bandKind === 'refill') {
+    kindTag = state.lang === 'zh' ? t('Mid-cycle reset segment') : 'Mid-cycle reset';
+  } else if (b.bandKind === 'early-reset') {
+    kindTag = t('Early reset');
+  } else if (b.bandKind === 'pre-refill' || b.bandKind === 'interrupted') {
+    kindTag = t('Pre-reset');
+  }
+  const kindPart = kindTag ? ` · ${kindTag}` : '';
+  return `<div class="chart-tooltip-cycle${b.isRefillSegment ? ' is-refill' : ''}"><span>${esc(t('Reset cycle'))} ${esc(b.rangeLabel)}${esc(pctPart)}${esc(kindPart)}</span></div>`;
 }
 
 function quotaTone(pct) {
@@ -7620,7 +7897,7 @@ refreshUploads();
 function translatePage() {
   document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
   document.documentElement.dataset.theme = state.theme;
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', state.theme === 'light' ? '#f3f5f8' : '#0b0f17');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', state.theme === 'light' ? '#eef2f6' : '#0b0f17');
   document.querySelectorAll('[data-i18n]').forEach((element) => { element.textContent = t(element.dataset.i18n); });
   document.querySelectorAll('[data-i18n-title]').forEach((element) => { element.title = t(element.dataset.i18nTitle); });
   $('language-toggle').textContent = state.lang === 'zh' ? 'EN' : '中文';
