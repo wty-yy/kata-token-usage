@@ -315,6 +315,14 @@ let resizeRaf = 0;
 let lastStatsEtag = '';
 let lastRefreshAt = 0;
 let lastUploadEtag = '';
+const DEVICE_STALE_AFTER_MS = 2 * 60 * 60 * 1000;
+const SNAPSHOT_STALE_AFTER_MS = 35 * 60 * 1000;
+const FRESHNESS_TICK_MS = 60 * 1000;
+let snapshotSource = '';
+let snapshotPublishedAt = '';
+let networkNoticeKey = '';
+let transientNoticeText = '';
+let lastDevicesHtml = '';
 let lastProviderSelectKey = '';
 let lastQuotaOverlaySelectKey = '';
 let lastDeviceSelectKey = '';
@@ -1654,11 +1662,115 @@ function periodSummary(mode = state.period) {
   return result;
 }
 
-function relative(value) {
+function relative(value, nowMs = Date.now()) {
   if (!value) return state.lang === 'zh' ? '尚未同步' : 'not synced';
-  const seconds = Math.max(0, (Date.now() - Date.parse(value)) / 1000);
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return state.lang === 'zh' ? '尚未同步' : 'not synced';
+  const seconds = Math.max(0, (nowMs - parsed) / 1000);
   if (state.lang === 'zh') return seconds < 60 ? '刚刚' : seconds < 3600 ? Math.floor(seconds / 60) + '分钟前' : seconds < 86400 ? Math.floor(seconds / 3600) + '小时前' : Math.floor(seconds / 86400) + '天前';
   return seconds < 60 ? 'just now' : seconds < 3600 ? Math.floor(seconds / 60) + 'm ago' : seconds < 86400 ? Math.floor(seconds / 3600) + 'h ago' : Math.floor(seconds / 86400) + 'd ago';
+}
+
+function isDeviceStale(device, nowMs = Date.now()) {
+  if (!device) return false;
+  if (device.stale === true) return true;
+  const updatedMs = Date.parse(device.updatedAt || '');
+  if (!Number.isFinite(updatedMs) || updatedMs <= 0) return false;
+  const rawThreshold = Number(device.staleAfterMs ?? state.data?.staleAfterMs);
+  const thresholdMs = Number.isFinite(rawThreshold) && rawThreshold > 0 ? rawThreshold : DEVICE_STALE_AFTER_MS;
+  return (nowMs - updatedMs) >= thresholdMs;
+}
+
+function evaluateSnapshotFreshness(nowMs = Date.now()) {
+  const empty = { isStale: false, snapshotAt: '', ageMs: 0, ageSec: 0, source: snapshotSource };
+  if (!state.data) return empty;
+  if (state.data.demo === true || query.has('demo')) return empty;
+
+  const pubMs = Date.parse(snapshotPublishedAt || '');
+  const validPublishedAt = Number.isFinite(pubMs) && pubMs > 0 ? snapshotPublishedAt : '';
+  const isKvSource = snapshotSource === 'cloudflare-kv';
+  if (isKvSource || validPublishedAt) {
+    const snapshotAt = validPublishedAt || state.data.generatedAt || '';
+    const tsMs = Date.parse(snapshotAt);
+    if (!Number.isFinite(tsMs) || tsMs <= 0) return empty;
+    const ageMs = nowMs - tsMs;
+    const ageSec = Math.max(0, Math.floor(ageMs / 1000));
+    return { isStale: ageMs >= SNAPSHOT_STALE_AFTER_MS, snapshotAt, ageMs: Math.max(0, ageMs), ageSec, source: snapshotSource || 'snapshot' };
+  }
+
+  const snapshotAt = state.data.generatedAt || '';
+  const tsMs = Date.parse(snapshotAt);
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return empty;
+  const ageMs = nowMs - tsMs;
+  const ageSec = Math.max(0, Math.floor(ageMs / 1000));
+  if (ageMs < SNAPSHOT_STALE_AFTER_MS) {
+    return { isStale: false, snapshotAt, ageMs: Math.max(0, ageMs), ageSec, source: '' };
+  }
+
+  const hasFrozenFreshDevice = allDevicesList.some((device) => device.stale === false && isDeviceStale(device, nowMs));
+  const uploadTsMs = Date.parse(uploadData?.generatedAt || '');
+  const hasStaleUploads = Number.isFinite(uploadTsMs) && uploadTsMs > 0 && (nowMs - uploadTsMs) >= SNAPSHOT_STALE_AFTER_MS;
+  if (!hasFrozenFreshDevice && !hasStaleUploads) {
+    return { isStale: false, snapshotAt, ageMs, ageSec, source: '' };
+  }
+  return { isStale: true, snapshotAt, ageMs, ageSec, source: 'cached' };
+}
+
+function formatSnapshotStaleMessage(snap) {
+  const timeStr = formatDateTime(snap.snapshotAt, timezone(), state.lang !== 'zh');
+  const ageStr = formatObservedAge(snap.ageSec);
+  return state.lang === 'zh'
+    ? `公开快照自 ${timeStr}（${ageStr}前）起未更新，源站可能暂时离线或同步暂停，当前展示缓存数据。`
+    : `Public snapshot has not updated since ${timeStr} (${ageStr} ago). Origin server may be offline or paused; showing cached data.`;
+}
+
+function updateUpdatedAtTitle() {
+  const el = $('updated-at');
+  if (!el) return;
+  const pubMs = Date.parse(snapshotPublishedAt || '');
+  const snapIso = (Number.isFinite(pubMs) && pubMs > 0 ? snapshotPublishedAt : '') || state.data?.generatedAt || '';
+  const snapMs = Date.parse(snapIso);
+  el.title = snapIso && Number.isFinite(snapMs) && snapMs > 0
+    ? (state.lang === 'zh' ? '快照生成于 ' : 'Snapshot published ') + formatDateTime(snapIso, timezone(), state.lang !== 'zh')
+    : '';
+}
+
+function syncNotice(nowMs = Date.now()) {
+  updateUpdatedAtTitle();
+  const el = $('notice');
+  if (!el) return;
+  if (transientNoticeText) {
+    el.textContent = transientNoticeText;
+    el.classList.remove('is-stale-snapshot');
+    el.hidden = false;
+    return;
+  }
+  if (networkNoticeKey) {
+    el.textContent = t(networkNoticeKey);
+    el.classList.remove('is-stale-snapshot');
+    el.hidden = false;
+    return;
+  }
+  const snap = evaluateSnapshotFreshness(nowMs);
+  if (snap.isStale) {
+    el.textContent = formatSnapshotStaleMessage(snap);
+    el.classList.add('is-stale-snapshot');
+    el.hidden = false;
+    return;
+  }
+  el.textContent = '';
+  el.classList.remove('is-stale-snapshot');
+  el.hidden = true;
+}
+
+function refreshFreshnessUI(nowMs = Date.now()) {
+  if (!state.data) {
+    syncNotice(nowMs);
+    return;
+  }
+  refreshLiveQuotaCountdowns(Math.floor(nowMs / 1000));
+  renderDevices(nowMs);
+  syncNotice(nowMs);
 }
 
 function renderProfile({ syncNav = true, skipStats = false } = {}) {
@@ -6529,7 +6641,7 @@ async function refreshUploads() {
     uploadFailed = true;
   } finally {
     uploadFetching = false;
-    if (shouldRender && state.data) { renderUploadSummary(); renderDevices(); }
+    if (shouldRender && state.data) { renderUploadSummary(); renderDevices(); syncNotice(); }
   }
 }
 
@@ -6549,7 +6661,8 @@ function getShareDeviceAccountIds() {
   return null;
 }
 
-function renderDevices() {
+function renderDevices(nowMs = Date.now()) {
+  if (!state.data) return;
   const isShareMode = state.tab === 'share' && state.user === 'all';
   const shareAccountIds = getShareDeviceAccountIds();
   const allUsers = state.data?.users || [];
@@ -6608,7 +6721,7 @@ function renderDevices() {
   const labelClientVersion = t('Client version'), labelUpToDate = t('Up to date');
   const latestClientVersion = typeof state.data?.latestClientVersion === 'string' ? state.data.latestClientVersion.trim() : '';
   const latestShort = latestClientVersion.slice(0, 8);
-  $('devices-list').innerHTML = list.map((device) => {
+  const rowsHtml = list.map((device) => {
     const traffic = deviceUploads.get(device.id);
     const trafficRows = `<span class="device-upload-line"><span>${labelToday}</span><strong title="${traffic ? exact(traffic.todayBytes) + ' B' : ''}">${bytes(traffic?.todayBytes)}</strong></span><span class="device-upload-line"><span>${labelMonth}</span><strong title="${traffic ? exact(traffic.monthBytes) + ' B' : ''}">${bytes(traffic?.monthBytes)}</strong></span>`;
     const allTime = device.periods?.allTime;
@@ -6638,13 +6751,19 @@ function renderDevices() {
         versionPill = `<span class="version-pill is-legacy" title="${esc(legacyTitle)}">${esc(labelLegacy)}</span>`;
       }
     }
-    const statusPill = `<span class="status-pill${device.stale ? ' stale' : ''}">${device.stale ? labelStale : labelSynced}</span>`;
+    const stale = isDeviceStale(device, nowMs);
+    const statusPill = `<span class="status-pill${stale ? ' stale' : ''}">${stale ? labelStale : labelSynced}</span>`;
     const statusHtml = versionPill ? `<span class="device-status-group">${statusPill}${versionPill}</span>` : statusPill;
     const ownerHtml = device.ownerId && userById.has(device.ownerId) && state.user !== device.ownerId
       ? `<button type="button" class="user-jump-link device-owner-link" data-user="${esc(device.ownerId)}" title="${esc(userJumpTitle(device.owner))}">${esc(device.owner)}</button>`
       : esc(device.owner);
-    return `<tr><td><span class="device-title">${esc(device.name)}</span><span class="device-subtitle">${esc(device.platform)}${versionTag} · ${labelLastSynced} ${relative(device.updatedAt)}</span></td><td>${ownerHtml}</td><td>${statusHtml}</td><td title="${exact(totalTokens)}">${compact(totalTokens)}</td><td>${money(costUsd)}</td><td>${device.activeDays ?? '—'}</td><td class="device-upload-cell" title="${escTrafficTitle}">${trafficRows}</td></tr>`;
+    return `<tr><td><span class="device-title">${esc(device.name)}</span><span class="device-subtitle">${esc(device.platform)}${versionTag} · ${labelLastSynced} ${relative(device.updatedAt, nowMs)}</span></td><td>${ownerHtml}</td><td>${statusHtml}</td><td title="${exact(totalTokens)}">${compact(totalTokens)}</td><td>${money(costUsd)}</td><td>${device.activeDays ?? '—'}</td><td class="device-upload-cell" title="${escTrafficTitle}">${trafficRows}</td></tr>`;
   }).join('');
+  const tbody = $('devices-list');
+  if (tbody && rowsHtml !== lastDevicesHtml) {
+    lastDevicesHtml = rowsHtml;
+    tbody.innerHTML = rowsHtml;
+  }
 }
 
 function renderControls({ includeNav = false, navImmediate = false, immediateAll = false } = {}) {
@@ -6807,6 +6926,7 @@ function render({ immediateIndicators = false } = {}) {
   hasStaleQuotaQueryParams = false;
   syncUrl();
   if (state.tab !== 'share' || state.user !== 'all') renderDevices();
+  syncNotice();
   triggerInitialEntrance();
 }
 
@@ -6815,24 +6935,30 @@ async function refresh() {
   try {
     const response = await fetch('/api/public/stats', { cache: 'no-cache', signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error('HTTP ' + response.status);
-    lastRefreshAt = Date.now();
-    const etag = response.headers.get('etag');
+    const nowMs = Date.now();
+    lastRefreshAt = nowMs;
+    snapshotSource = (response.headers?.get?.('x-hub-source') || '').trim().toLowerCase();
+    snapshotPublishedAt = (response.headers?.get?.('x-hub-published-at') || '').trim();
+    networkNoticeKey = '';
+    transientNoticeText = '';
+    const etag = response.headers?.get?.('etag') || '';
     if (etag && etag === lastStatsEtag && state.data) {
-      refreshLiveQuotaCountdowns();
-      $('notice').hidden = true;
+      refreshFreshnessUI(nowMs);
       return;
     }
     const next = await response.json();
     if (!etag && state.data && next?.generatedAt && next.generatedAt === state.data.generatedAt && next.schemaVersion === state.data.schemaVersion) {
-      refreshLiveQuotaCountdowns();
-      $('notice').hidden = true;
+      refreshFreshnessUI(nowMs);
       return;
     }
-    lastStatsEtag = etag || '';
+    lastStatsEtag = etag;
     setStatsData(next);
     render();
-    $('notice').hidden = true;
-  } catch { $('notice').textContent = t(state.data ? 'Connection interrupted. Showing the last synced data.' : 'Unable to load usage. Please refresh later.'); $('notice').hidden = false; }
+  } catch {
+    transientNoticeText = '';
+    networkNoticeKey = state.data ? 'Connection interrupted. Showing the last synced data.' : 'Unable to load usage. Please refresh later.';
+    syncNotice();
+  }
   finally { state.fetching = false; $('refresh').disabled = false; $('refresh').classList.remove('is-loading'); }
 }
 
@@ -7772,7 +7898,7 @@ $('heatmap').addEventListener('keydown', (event) => {
 });
 $('refresh').addEventListener('click', () => { refresh(); refreshUploads(); });
 let shareResetTimer = 0;
-$('share').addEventListener('click', async () => { try { await copyTextSafe(location.href); clearTimeout(shareResetTimer); $('share').innerHTML = ICON_CHECK + '<span data-i18n="Copied">' + esc(t('Copied')) + '</span>'; shareResetTimer = setTimeout(() => { $('share').innerHTML = ICON_SHARE + '<span data-i18n="Share">' + esc(t('Share')) + '</span>'; }, 1500); } catch { $('notice').textContent = t('Page URL') + ': ' + location.href; $('notice').hidden = false; } });
+$('share').addEventListener('click', async () => { try { await copyTextSafe(location.href); clearTimeout(shareResetTimer); $('share').innerHTML = ICON_CHECK + '<span data-i18n="Copied">' + esc(t('Copied')) + '</span>'; shareResetTimer = setTimeout(() => { $('share').innerHTML = ICON_SHARE + '<span data-i18n="Share">' + esc(t('Share')) + '</span>'; }, 1500); } catch { transientNoticeText = t('Page URL') + ': ' + location.href; syncNotice(); } });
 $('share-scope').addEventListener('change', (event) => {
   state.shareScope = event.target.value;
   state.shareSelectedCycleKey = '';
@@ -7834,8 +7960,8 @@ $('share-copy').addEventListener('click', async () => {
     $('share-copy').innerHTML = ICON_CHECK + '<span data-i18n="Copied">' + esc(t('Copied')) + '</span>';
     shareCopyTimer = setTimeout(() => { $('share-copy').innerHTML = '<span data-i18n="Copy summary">' + esc(t('Copy summary')) + '</span>'; }, 1500);
   } catch {
-    $('notice').textContent = [header, ...lines].join(' | ');
-    $('notice').hidden = false;
+    transientNoticeText = [header, ...lines].join(' | ');
+    syncNotice();
   }
 });
 function handleResize() {
@@ -7882,9 +8008,14 @@ document.addEventListener('visibilitychange', () => {
     refresh();
     refreshUploads();
   } else if (state.data) {
-    refreshLiveQuotaCountdowns();
+    refreshFreshnessUI();
   }
 });
+setInterval(() => {
+  if (!document.hidden && state.data) {
+    refreshFreshnessUI();
+  }
+}, FRESHNESS_TICK_MS);
 setInterval(() => {
   if (!document.hidden) {
     refresh();
@@ -7908,6 +8039,7 @@ function translatePage() {
   $('heat-3d-zoom-in')?.setAttribute('aria-label', t('Zoom in'));
   $('heat-3d-zoom-out')?.setAttribute('aria-label', t('Zoom out'));
   syncAllCustomSelects();
+  syncNotice();
 }
 $('language-toggle').addEventListener('click', () => { closeAllPopovers({ restoreFocus: false }); state.lang = state.lang === 'zh' ? 'en' : 'zh'; try { localStorage.setItem('token-usage-language', state.lang); } catch {} try { const u = new URL(location.href); if (u.searchParams.has('lang')) { u.searchParams.set('lang', state.lang === 'zh' ? 'zh-CN' : 'en'); history.replaceState(null, '', u); } } catch {} translatePage(); render({ immediateIndicators: true }); });
 $('theme-toggle').addEventListener('click', () => {

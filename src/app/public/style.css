@@ -1501,6 +1501,22 @@ h1 {
   font-size: 12px;
 }
 
+.notice.is-stale-snapshot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  line-height: 1.45;
+}
+
+.notice.is-stale-snapshot::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warning);
+  flex-shrink: 0;
+}
+
 /* Main two-column telemetry grid */
 .usage-grid {
   display: grid;
@@ -5464,6 +5480,7 @@ html.theme-transitioning body,
 html.theme-transitioning .top-nav,
 html.theme-transitioning .profile-card,
 html.theme-transitioning .panel,
+html.theme-transitioning .notice,
 html.theme-transitioning .week-labels,
 html.theme-transitioning .segmented,
 html.theme-transitioning .mix-donut > div,

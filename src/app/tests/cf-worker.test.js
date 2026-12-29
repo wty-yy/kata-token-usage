@@ -88,7 +88,10 @@ test('private uploads retain method, body and credentials, with no caching', asy
 test('conditional requests and HEAD have no body, asset versions have distinct cache keys', async t => {
   const { run, reads } = await setup(t);
   const first = await run('/api/public/stats');
-  assert.equal((await run('/api/public/stats', { headers: { 'if-none-match': 'W/' + first.headers.get('etag') } })).status, 304);
+  const notModified = await run('/api/public/stats', { headers: { 'if-none-match': 'W/' + first.headers.get('etag') } });
+  assert.equal(notModified.status, 304);
+  assert.equal(notModified.headers.get('x-hub-source'), 'cloudflare-kv');
+  assert.equal(notModified.headers.get('x-hub-published-at'), '2026-10-25T12:00:00Z');
   assert.equal(await (await run('/', { method: 'HEAD' })).text(), '');
   assert.match((await run('/app.js?v=aaaa')).headers.get('cache-control'), /immutable/);
   await run('/app.js?v=bbbb');
