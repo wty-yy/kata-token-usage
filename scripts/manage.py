@@ -123,6 +123,13 @@ def quoted(value):
     return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
 
 
+def unit_path(value):
+    text = str(value)
+    if '\n' in text or '\r' in text:
+        raise ValueError('Systemd unit path must not contain newlines')
+    return text.replace('%', '%%')
+
+
 def unit_section(name, settings):
     return '[' + name + ']\n' + '\n'.join(f'{key}={value}' for key, value in settings) + '\n\n'
 
@@ -221,7 +228,7 @@ def server(args):
     worker = root / 'deploy/cf-worker.mjs'
     write(worker, worker.read_text(encoding='utf-8').replace("'usage.example.com'", json.dumps(urlsplit(public_url).hostname)))
     settings = [
-        ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
+        ('Type', 'simple'), ('WorkingDirectory', unit_path(root)),
         ('Environment', quoted('TZ=' + args.timezone)), ('Environment', 'NODE_ENV=production'),
         ('Environment', quoted('HUB_PERSIST_INTERVAL_MS=30000')),
         ('Environment', quoted('PUBLIC_STATS_SCHEMA=2')),
@@ -248,8 +255,8 @@ def server(args):
     write(root / f'deploy/{name}-backup.timer', timer)
     push = unit_section('Unit', [('Description', 'Push Token Usage public snapshot to Cloudflare'), ('After', f'network-online.target {name}.service'), ('Wants', 'network-online.target')])
     push += unit_section('Service', [
-        ('Type', 'oneshot'), ('WorkingDirectory', str(root).replace('%', '%%')),
-        ('EnvironmentFile', quoted(root / 'config/cloudflare.env')),
+        ('Type', 'oneshot'), ('WorkingDirectory', unit_path(root)),
+        ('EnvironmentFile', unit_path(root / 'config/cloudflare.env')),
         ('ExecStart', f'/usr/bin/python3 {quoted(root / "deploy/cf-push.py")}'),
         ('TimeoutStartSec', '240'), ('UMask', '0077')
     ])
@@ -260,7 +267,7 @@ def server(args):
     write(root / f'deploy/{name}-cf-push.timer', push_timer)
     updater = unit_section('Unit', [('Description', 'Token Usage automatic updater'), ('After', f'network-online.target {name}.service'), ('Wants', 'network-online.target')])
     updater += unit_section('Service', [
-        ('Type', 'oneshot'), ('WorkingDirectory', str(root).replace('%', '%%')),
+        ('Type', 'oneshot'), ('WorkingDirectory', unit_path(root)),
         ('Environment', quoted('AUTO_UPDATE_SERVICE=' + name)),
         ('ExecStart', f'/usr/bin/python3 {quoted(root / "deploy/auto-update.py")}'),
         ('Nice', '15'), ('IOSchedulingClass', 'idle'), ('MemoryHigh', '256M'),
@@ -366,7 +373,7 @@ def client(args):
     environment_path = str(node.parent) + ':/usr/local/bin:/usr/bin:/bin'
     unit = unit_section('Unit', [('Description', f'Headless Token Usage collector ({name})'), ('After', 'network-online.target')])
     unit += unit_section('Service', [
-        ('Type', 'simple'), ('WorkingDirectory', str(root).replace('%', '%%')),
+        ('Type', 'simple'), ('WorkingDirectory', unit_path(root)),
         ('Environment', quoted('PATH=' + environment_path)), ('Environment', quoted('TZ=' + args.timezone)),
         ('Environment', quoted('RAYON_NUM_THREADS=2')), ('Environment', quoted('NODE_USE_ENV_PROXY=1')),
         ('ExecStart', f'{quoted(node)} {quoted(root / "run.cjs")}'), ('Restart', 'always'),
