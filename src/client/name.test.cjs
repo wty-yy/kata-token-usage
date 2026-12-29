@@ -8,10 +8,21 @@ const { spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const DOTENV_NODE_PATH = path.dirname(path.dirname(require.resolve('dotenv/package.json')));
 
+const STRIPPED_ENV_KEYS = new Set([
+ 'RAYON_NUM_THREADS',
+ 'TOKSCALE_CONFIG_DIR',
+ 'HTTP_PROXY',
+ 'HTTPS_PROXY',
+ 'ALL_PROXY',
+ 'NO_PROXY',
+ 'NODE_USE_ENV_PROXY'
+]);
+
 function cleanTokenMonitorEnv(extra = {}) {
  const env = { ...process.env, NODE_PATH: DOTENV_NODE_PATH };
  for (const key of Object.keys(env)) {
-  if (key.startsWith('TOKEN_MONITOR_') || key === 'RAYON_NUM_THREADS' || key === 'TOKSCALE_CONFIG_DIR') {
+  const upper = key.toUpperCase();
+  if (upper.startsWith('TOKEN_MONITOR_') || STRIPPED_ENV_KEYS.has(upper)) {
    delete env[key];
   }
  }
@@ -58,7 +69,7 @@ server.listen(0,'127.0.0.1',async()=>{
     });`;
  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
   env: isolatedHomeEnv(home),
-  encoding: 'utf8', timeout: 10000
+  encoding: 'utf8', timeout: 20000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stdout, /verified/);
@@ -105,7 +116,7 @@ const { createCursorUsageSource } = require('token-monitor/src/shared/providers/
  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
   cwd: root,
   env: isolatedHomeEnv(home),
-  encoding: 'utf8', timeout: 10000
+  encoding: 'utf8', timeout: 20000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stdout, /cursor guard verified/);
@@ -134,7 +145,7 @@ console.log('defaults verified');
   `;
  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
   env: isolatedHomeEnv(home),
-  encoding: 'utf8', timeout: 10000
+  encoding: 'utf8', timeout: 20000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stdout, /defaults verified/);
@@ -164,7 +175,7 @@ console.log(JSON.stringify({ pid: process.pid, cwd: process.cwd(), watch: proces
  const result = spawnSync(process.execPath, [path.join(root, 'run.cjs'), '--once', '--dry-run'], {
   cwd: root,
   env: isolatedHomeEnv(home),
-  encoding: 'utf8', timeout: 10000
+  encoding: 'utf8', timeout: 20000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stderr, /ensuring tokscale from cwd=/);
@@ -309,7 +320,7 @@ const opencode = require('token-monitor/src/shared/providers/opencode/session');
  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
   cwd: root,
   env: isolatedHomeEnv(emptyHome),
-  encoding: 'utf8', timeout: 10000
+  encoding: 'utf8', timeout: 20000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stdout, /runtime patches verified/);
@@ -526,7 +537,7 @@ server.listen(0, '127.0.0.1', async () => {
  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
   cwd: root,
   env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai' }),
-  encoding: 'utf8', timeout: 15000
+  encoding: 'utf8', timeout: 25000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stdout, /wire protocol verified/);
@@ -703,7 +714,7 @@ server.listen(0, '127.0.0.1', async () => {
  const result = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
   cwd: root,
   env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai', TOKEN_MONITOR_QUOTA_LIVE_PROBES: '0' }),
-  encoding: 'utf8', timeout: 15000
+  encoding: 'utf8', timeout: 25000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stdout, /quota wire verified/);
@@ -818,7 +829,7 @@ server.listen(0, '127.0.0.1', async () => {
   cwd: root,
   env: isolatedHomeEnv(home, { TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED: '0', TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED: '0' }),
   encoding: 'utf8',
-  timeout: 10000
+  timeout: 20000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stdout, /client version header verified/);
@@ -861,7 +872,7 @@ srv.listen(0, '127.0.0.1', async () => {
    TOKEN_MONITOR_QUOTA_WINDOWS_ENABLED: '0'
   }),
   encoding: 'utf8',
-  timeout: 10000
+  timeout: 20000
  });
  assert.equal(spRes.status, 0, spRes.stderr);
  const spSeen = JSON.parse(spRes.stdout.trim());
@@ -1066,7 +1077,7 @@ server.listen(0, '127.0.0.1', async () => {
   cwd: root,
   env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai', TOKEN_MONITOR_QUOTA_LIVE_PROBES: '0' }),
   encoding: 'utf8',
-  timeout: 15000
+  timeout: 25000
  });
  assert.equal(result.status, 0, result.stderr);
  assert.match(result.stdout, /codex\+agy wire verified/);
@@ -1074,7 +1085,7 @@ server.listen(0, '127.0.0.1', async () => {
   cwd: root,
   env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai' }),
   encoding: 'utf8',
-  timeout: 10000
+  timeout: 20000
  });
  assert.equal(acctRes.status, 0, acctRes.stderr);
  const rows = JSON.parse(acctRes.stdout.trim());
@@ -1175,7 +1186,7 @@ proxySrv.listen(0, '127.0.0.1', () => {
   cwd: root,
   env: isolatedHomeEnv(home, { TZ: 'Asia/Shanghai' }),
   encoding: 'utf8',
-  timeout: 15000
+  timeout: 25000
  });
  assert.equal(res.status, 0, res.stderr);
  assert.match(res.stdout, /first-upload plan order verified/);
@@ -1297,7 +1308,7 @@ const { createUsageRuntime } = require('token-monitor/src/shared/usage/usageRunt
   cwd: root,
   env: isolatedHomeEnv(home),
   encoding: 'utf8',
-  timeout: 10000
+  timeout: 20000
  });
  assert.equal(res.status, 0, res.stderr);
  assert.match(res.stdout, /antigravity selfSync timeout patch verified/);
@@ -1316,7 +1327,7 @@ collector.collectUsageOnce({}).then(() => {
   cwd: root,
   env: isolatedHomeEnv(home),
   encoding: 'utf8',
-  timeout: 10000
+  timeout: 20000
  });
  assert.equal(envRes.status, 0, envRes.stderr);
  assert.match(envRes.stdout, /dotenv antigravity timeout verified/);

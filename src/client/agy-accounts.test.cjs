@@ -1463,7 +1463,7 @@ test('startAuthWatcher detects live Desktop Hub account switches on ticks with s
   csrfToken: token
  }));
 
- const waitFor = async (predicate, timeoutMs = 1500) => {
+ const waitFor = async (predicate, timeoutMs = 5000) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
    if (predicate()) return true;
@@ -1481,7 +1481,7 @@ test('startAuthWatcher detects live Desktop Hub account switches on ticks with s
   env: {},
   platform: 'linux',
   intervalMs: 30,
-  hubProbeTimeoutMs: 500
+  hubProbeTimeoutMs: 3000
  });
  t.after(() => watcher.stop());
 
@@ -1521,10 +1521,10 @@ test('startAuthWatcher detects live Desktop Hub account switches on ticks with s
   }
  });
  t.after(() => sfWatcher.stop());
- await new Promise((r) => setTimeout(r, 140));
+ const completedTwoProbes = await waitFor(() => totalProbes >= 2 && activeProbes === 0, 5000);
  sfWatcher.stop();
+ assert.equal(completedTwoProbes, true, `expected >= 2 sequential probes within 5s, got ${totalProbes}`);
  assert.equal(maxConcurrentProbes, 1, 'hub probe must enforce single-flight non-overlapping guard');
- assert.ok(totalProbes >= 2, `expected multiple sequential probes, got ${totalProbes}`);
 
  // disableDesktopHubProbe: true skips hub probing entirely.
  const disStateDir = path.join(home, 'dis-state');

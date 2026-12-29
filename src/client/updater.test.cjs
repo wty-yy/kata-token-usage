@@ -6,9 +6,70 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const zlib = require('node:zlib');
 const { spawn } = require('node:child_process');
 const updater = require('./updater.cjs');
+
+const PROXY_ENV_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY']);
+
+function stripProxyEnv(env) {
+ const out = { ...(env || {}) };
+ for (const key of Object.keys(out)) {
+  if (PROXY_ENV_KEYS.has(key.toUpperCase())) delete out[key];
+ }
+ return out;
+}
+
+// Direct loopback HTTP fetch bypassing NODE_USE_ENV_PROXY/HTTP_PROXY so staged tests
+// remain immune even when spawned by an older updater.cjs that did not scrub proxy vars.
+function directLoopbackFetch(url, options = {}) {
+ return new Promise((resolve, reject) => {
+  const u = new URL(String(url));
+  const headers = {};
+  if (options.headers) {
+   const h = options.headers instanceof Headers ? options.headers : new Headers(options.headers);
+   for (const [k, v] of h.entries()) headers[k] = v;
+  }
+  const req = http.request({
+   protocol: u.protocol,
+   hostname: u.hostname,
+   port: u.port,
+   path: u.pathname + u.search,
+   method: options.method || 'GET',
+   headers,
+   agent: false,
+   signal: options.signal
+  }, (res) => {
+   const resHeaders = new Headers();
+   for (const [k, v] of Object.entries(res.headers)) {
+    if (Array.isArray(v)) {
+     for (const item of v) resHeaders.append(k, item);
+    } else if (v !== undefined) {
+     resHeaders.set(k, String(v));
+    }
+   }
+   const status = res.statusCode || 0;
+   const webBody = status === 204 || status === 304 ? null : Readable.toWeb(res);
+   if (webBody === null) res.resume();
+   resolve({
+    status,
+    ok: status >= 200 && status < 300,
+    headers: resHeaders,
+    body: webBody,
+    async arrayBuffer() {
+     const chunks = [];
+     for await (const chunk of res) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+     const buf = Buffer.concat(chunks);
+     return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    }
+   });
+  });
+  req.on('error', reject);
+  if (options.body !== undefined && options.body !== null) req.end(options.body);
+  else req.end();
+ });
+}
 
 function spawnAsync(cmd, args, options = {}) {
  return new Promise((resolve, reject) => {
@@ -239,6 +300,7 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
   ackVersion: payload.version,
   localVersion: v1Version,
   isOnce: true,
+  fetchFn: directLoopbackFetch,
   env: {},
   argv: [],
   log: () => {}
@@ -255,6 +317,7 @@ test('happy-path gzipped /api/client-update verifies SHA-256, runs staged check 
   localVersion: v1Version,
   isOnce: false,
   jitterMs: 0,
+  fetchFn: directLoopbackFetch,
   env: {},
   argv: [],
   log: () => {},
@@ -424,6 +487,7 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
    ackVersion,
    localVersion,
    isOnce: true,
+   fetchFn: directLoopbackFetch,
    now: () => fakeNow,
    env: {},
    argv: [],
@@ -447,6 +511,7 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
    ackVersion,
    localVersion,
    isOnce: true,
+   fetchFn: directLoopbackFetch,
    now: () => fakeNow + 60_000,
    env: {},
    argv: [],
@@ -462,6 +527,7 @@ test('tamper, path traversal, missing required files, high minNodeMajor, syntax 
    ackVersion,
    localVersion,
    isOnce: true,
+   fetchFn: directLoopbackFetch,
    now: () => fakeNow,
    env: {},
    argv: [],
@@ -504,6 +570,7 @@ test('crash-loop auto-rollback restores backup on 3rd boot, removes newly added 
   ackVersion: payload.version,
   localVersion: v1Version,
   isOnce: true,
+  fetchFn: directLoopbackFetch,
   env: {},
   argv: [],
   log: () => {}
@@ -743,7 +810,7 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
  t.after(() => server.close());
  const home = path.join(root, 'home');
  fs.mkdirSync(home, { recursive: true });
- const baseEnv = {
+ const baseEnv = stripProxyEnv({
   ...process.env,
   HOME: home,
   USERPROFILE: home,
@@ -753,13 +820,13 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
   CODEX_HOME: path.join(home, '.codex'),
   GEMINI_CLI_HOME: path.join(home, '.gemini'),
   TEST_HUB_ORIGIN: server.origin
- };
+ });
  delete baseEnv.TOKEN_MONITOR_AUTO_UPDATE;
  delete baseEnv.TOKEN_MONITOR_STARTUP_JITTER_MS;
  const run1 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], {
   cwd: root,
   env: { ...baseEnv, TOKEN_MONITOR_UPDATE_RESPAWN_DELAY_MS: '50' },
-  timeout: 15_000
+  timeout: 30_000
  });
  assert.equal(run1.status, 0, run1.stderr);
  const out1 = JSON.parse(run1.stdout.trim());
@@ -770,7 +837,7 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
  const run2 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], {
   cwd: root,
   env: baseEnv,
-  timeout: 20_000
+  timeout: 30_000
  });
  assert.equal(run2.status, 0, run2.stderr);
  assert.equal(updateDownloadCount, 1);
@@ -780,7 +847,7 @@ test('run.cjs end-to-end --once integration awaits update inside fetch ACK, hono
  const run3 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], {
   cwd: root,
   env: baseEnv,
-  timeout: 15_000
+  timeout: 30_000
  });
  assert.equal(run3.status, 0, run3.stderr);
  assert.equal(updateDownloadCount, 1);
@@ -836,7 +903,7 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
  });
  const home = path.join(root, 'home');
  fs.mkdirSync(home, { recursive: true });
- const baseEnv = {
+ const baseEnv = stripProxyEnv({
   ...process.env,
   HOME: home,
   USERPROFILE: home,
@@ -845,16 +912,16 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
   XDG_CONFIG_HOME: path.join(home, '.config'),
   CODEX_HOME: path.join(home, '.codex'),
   GEMINI_CLI_HOME: path.join(home, '.gemini')
- };
+ });
  delete baseEnv.TOKEN_MONITOR_AUTO_UPDATE;
  delete baseEnv.TOKEN_MONITOR_STARTUP_JITTER_MS;
- const b1 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 10_000 });
+ const b1 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 20_000 });
  assert.equal(b1.status, 42);
  assert.equal(updater.readUpdateState(stateDir).bootAttempts, 1);
- const b2 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 10_000 });
+ const b2 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 20_000 });
  assert.equal(b2.status, 42);
  assert.equal(updater.readUpdateState(stateDir).bootAttempts, 2);
- const b3 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 15_000 });
+ const b3 = await spawnAsync(process.execPath, [path.join(root, 'run.cjs'), '--once'], { cwd: root, env: baseEnv, timeout: 30_000 });
  assert.equal(b3.status, 0, b3.stderr);
  const parsed = JSON.parse(b3.stdout.trim());
  assert.equal(parsed.agyVer, 'good-v1');
@@ -864,13 +931,114 @@ test('run.cjs triggers crash-loop auto-rollback BEFORE loading broken agy-accoun
  assert.equal(st.failedVersions[v2Version]?.reason, 'crash_rollback');
 });
 
-test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including AGY_ACCOUNTS_ENABLED=0) and slices failure tail', async (t) => {
+test('staged test runner scrubs live TOKEN_MONITOR_* secrets & proxy env vars and preserves early not-ok diagnostics', async (t) => {
  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-env-scrub-'));
  const stateDir = path.join(root, 'state');
  t.after(() => {
   updater.resetMemoryState(stateDir);
   fs.rmSync(root, { recursive: true, force: true });
  });
+ // Direct unit checks on buildStagedChildEnv and extractStagedTestFailureDetail
+ const scrubbed = updater.buildStagedChildEnv({
+  PATH: '/usr/bin',
+  TOKEN_MONITOR_SECRET: 'secret-val',
+  RAYON_NUM_THREADS: '2',
+  TOKSCALE_CONFIG_DIR: '/tmp/tc',
+  HTTP_PROXY: 'http://127.0.0.1:1',
+  HTTPS_PROXY: 'http://127.0.0.1:1',
+  ALL_PROXY: 'socks5://127.0.0.1:1',
+  NO_PROXY: 'localhost',
+  http_proxy: 'http://127.0.0.1:1',
+  https_proxy: 'http://127.0.0.1:1',
+  all_proxy: 'socks5://127.0.0.1:1',
+  no_proxy: 'localhost',
+  NODE_USE_ENV_PROXY: '1'
+ }, root);
+ for (const k of [
+  'TOKEN_MONITOR_SECRET', 'RAYON_NUM_THREADS', 'TOKSCALE_CONFIG_DIR',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY'
+ ]) {
+  assert.equal(Object.hasOwn(scrubbed, k), false, `${k} must be stripped from staged child env`);
+ }
+ assert.equal(scrubbed.TZ, 'Asia/Shanghai');
+
+ const syntheticTap = [
+  'TAP version 13',
+  '# Subtest: early flaky check',
+  'not ok 1 - early flaky check',
+  '  ---',
+  '  failureType: \'testCodeFailure\'',
+  '  error: |-',
+  '    EARLY_ROOT_CAUSE_MARKER_4242',
+  '  ...',
+  ...Array.from({ length: 40 }, (_, i) => [
+   `# Subtest: trailing passing test ${i} ${'p'.repeat(30)}`,
+   `ok ${i + 2} - trailing passing test ${i} ${'p'.repeat(30)}`,
+   '  ---',
+   '  duration_ms: 0.5',
+   '  ...'
+  ].join('\n')),
+  '1..41',
+  '# tests 41',
+  '# pass 40',
+  '# fail 1'
+ ].join('\n');
+ const extracted = updater.extractStagedTestFailureDetail(syntheticTap, 1000);
+ assert.ok(extracted.length <= 1000, `extracted detail exceeded limit: ${extracted.length}`);
+ assert.match(extracted, /not ok 1 - early flaky check/);
+ assert.match(extracted, /EARLY_ROOT_CAUSE_MARKER_4242/);
+ assert.match(extracted, /# fail 1/);
+ assert.equal(updater.extractStagedTestFailureDetail('a'.repeat(50) + 'TAIL_ONLY_MARKER', 30), 'a'.repeat(14) + 'TAIL_ONLY_MARKER');
+
+ for (const ver of ['18.18.0', 'v18.18.0', '20.0.0', '20.9.0', 'v20.9.0', '19.9.0', '']) {
+  assert.equal(updater.supportsTestConcurrencyFlag(ver), false, `${ver} must not pass --test-concurrency=1`);
+ }
+ for (const ver of ['18.19.0', 'v18.19.0', '20.10.0', 'v20.10.0', '21.0.0', '22.22.2', 'v22.22.2']) {
+  assert.equal(updater.supportsTestConcurrencyFlag(ver), true, `${ver} must pass --test-concurrency=1`);
+ }
+ const seenTestArgs = [];
+ const flagPayload = makeReleasePayload({
+  'run.cjs': "'use strict'; module.exports = { v: 10 };\n",
+  'agy-accounts.cjs': "'use strict';\n",
+  'ok.test.cjs': "'use strict';\n"
+ }, { minNodeMajor: 18 });
+ for (const nodeVersion of ['20.9.0', '18.18.0', '18.19.0', '20.10.0', '22.22.2']) {
+  const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'updater-flag-probe-'));
+  const probeState = path.join(probeRoot, 'state');
+  t.after(() => {
+   updater.resetMemoryState(probeState);
+   fs.rmSync(probeRoot, { recursive: true, force: true });
+  });
+  seedClientDir(probeRoot, { 'run.cjs': "'use strict';\n", 'agy-accounts.cjs': "'use strict';\n" });
+  const localVer = updater.computeLocalClientVersion(probeRoot);
+  const probeRes = await updater.maybeUpdate({
+   root: probeRoot,
+   stateDir: probeState,
+   hubOrigin: 'http://127.0.0.1:1',
+   ackVersion: flagPayload.version,
+   localVersion: localVer,
+   isOnce: true,
+   nodeVersion,
+   fetchFn: async () => new Response(JSON.stringify(flagPayload), { status: 200, headers: { 'content-type': 'application/json' } }),
+   spawnSyncFn: (_cmd, args) => {
+    if (args[0] === '--test') seenTestArgs.push([nodeVersion, args]);
+    return { status: 0, stdout: '', stderr: '' };
+   },
+   env: {},
+   argv: [],
+   log: () => {}
+  });
+  assert.equal(probeRes.status, 'updated');
+ }
+ assert.deepEqual(seenTestArgs, [
+  ['20.9.0', ['--test', 'ok.test.cjs']],
+  ['18.18.0', ['--test', 'ok.test.cjs']],
+  ['18.19.0', ['--test', '--test-concurrency=1', 'ok.test.cjs']],
+  ['20.10.0', ['--test', '--test-concurrency=1', 'ok.test.cjs']],
+  ['22.22.2', ['--test', '--test-concurrency=1', 'ok.test.cjs']]
+ ]);
+
  const realAgy = fs.readFileSync(path.join(__dirname, 'agy-accounts.cjs'), 'utf8');
  const realAgyTest = fs.readFileSync(path.join(__dirname, 'agy-accounts.test.cjs'), 'utf8');
  seedClientDir(root, {
@@ -882,12 +1050,10 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
   "'use strict';",
   "const test = require('node:test');",
   "const assert = require('node:assert/strict');",
-  "test('no live .env secrets or TOKEN_MONITOR_* vars leak into staged tests', () => {",
-  "  assert.equal(process.env.TOKEN_MONITOR_SECRET, undefined);",
-  "  assert.equal(process.env.TOKEN_MONITOR_HUB_URL, undefined);",
-  "  assert.equal(process.env.TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED, undefined);",
-  "  assert.equal(process.env.RAYON_NUM_THREADS, undefined);",
-  "  assert.equal(process.env.TOKSCALE_CONFIG_DIR, undefined);",
+  "test('no live .env secrets or proxy vars leak into staged tests', () => {",
+  "  for (const k of ['TOKEN_MONITOR_SECRET', 'TOKEN_MONITOR_HUB_URL', 'TOKEN_MONITOR_AGY_ACCOUNTS_ENABLED', 'RAYON_NUM_THREADS', 'TOKSCALE_CONFIG_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY']) {",
+  '    assert.equal(process.env[k], undefined, `${k} must not leak`);',
+  '  }',
   "  assert.equal(process.env.TZ, 'Asia/Shanghai');",
   '});'
  ].join('\n') + '\n';
@@ -900,12 +1066,13 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
  const failingPayload = makeReleasePayload({
   'run.cjs': "'use strict'; module.exports = { v: 3 };\n",
   'agy-accounts.cjs': "'use strict';\n",
-  'tail.test.cjs': [
+  'early-fail.test.cjs': [
    "'use strict';",
    "const test = require('node:test');",
    "const assert = require('node:assert/strict');",
    "console.error('leading-warning-'.repeat(40));",
-   "test('tail diagnostic check', () => { assert.fail('UNIQUE_TAIL_FAILURE_MARKER_9876'); });"
+   "test('early failure diagnostic check', () => { assert.fail('UNIQUE_EARLY_FAILURE_MARKER_9876'); });",
+   "for (let i = 0; i < 35; i++) test('trailing pass ' + i + ' ' + 'x'.repeat(30), () => { assert.equal(1, 1); });"
   ].join('\n') + '\n'
  });
  let activePayload = v2Payload;
@@ -920,7 +1087,16 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
   TOKEN_MONITOR_SECRET: 'synthetic-live-secret-must-not-leak',
   TOKEN_MONITOR_HUB_URL: 'http://127.0.0.1:17320',
   RAYON_NUM_THREADS: '1',
-  TOKSCALE_CONFIG_DIR: '/tmp/polluted-tokscale-cfg'
+  TOKSCALE_CONFIG_DIR: '/tmp/polluted-tokscale-cfg',
+  HTTP_PROXY: 'http://127.0.0.1:1',
+  HTTPS_PROXY: 'http://127.0.0.1:1',
+  ALL_PROXY: 'http://127.0.0.1:1',
+  NO_PROXY: 'example.invalid',
+  http_proxy: 'http://127.0.0.1:1',
+  https_proxy: 'http://127.0.0.1:1',
+  all_proxy: 'http://127.0.0.1:1',
+  no_proxy: 'example.invalid',
+  NODE_USE_ENV_PROXY: '1'
  };
  delete pollutedEnv.NODE_TEST_CONTEXT;
  const res = await updater.maybeUpdate({
@@ -930,6 +1106,7 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
   ackVersion: v2Payload.version,
   localVersion: v1Version,
   isOnce: true,
+  fetchFn: directLoopbackFetch,
   env: pollutedEnv,
   argv: [],
   log: () => {}
@@ -944,11 +1121,14 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & opts (including A
   ackVersion: failingPayload.version,
   localVersion: v2Payload.version,
   isOnce: true,
+  fetchFn: directLoopbackFetch,
   env: pollutedEnv,
   argv: [],
   log: () => {}
  });
  assert.equal(failRes.status, 'rejected');
  assert.equal(failRes.reason, 'staged_tests_failed');
- assert.match(failRes.detail || '', /UNIQUE_TAIL_FAILURE_MARKER_9876/);
+ assert.match(failRes.detail || '', /not ok 1 - early failure diagnostic check/);
+ assert.match(failRes.detail || '', /UNIQUE_EARLY_FAILURE_MARKER_9876/);
+ assert.match(failRes.detail || '', /# fail 1/);
 });

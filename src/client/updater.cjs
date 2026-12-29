@@ -17,7 +17,17 @@ const COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_JITTER_MS = 15_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 const DEFAULT_CHECK_TIMEOUT_MS = 15_000;
-const DEFAULT_TEST_TIMEOUT_MS = 45_000;
+const DEFAULT_TEST_TIMEOUT_MS = 90_000;
+const DEFAULT_TEST_DETAIL_MAX_CHARS = 1500;
+const STAGED_STRIPPED_ENV_KEYS = new Set([
+  'RAYON_NUM_THREADS',
+  'TOKSCALE_CONFIG_DIR',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'NODE_USE_ENV_PROXY'
+]);
 const MAX_BOOT_ATTEMPTS = 2;
 const RESPAWN_DELAY_MS = 2000;
 const MAX_FAILED_VERSIONS_KEPT = 32;
@@ -644,7 +654,8 @@ function validateUpdatePayload(payload, { ackVersion, nodeVersion = process.vers
 function buildStagedChildEnv(env, root) {
   const childEnv = { ...(env || {}) };
   for (const key of Object.keys(childEnv)) {
-    if (key.startsWith('TOKEN_MONITOR_') || key === 'RAYON_NUM_THREADS' || key === 'TOKSCALE_CONFIG_DIR') {
+    const upper = key.toUpperCase();
+    if (upper.startsWith('TOKEN_MONITOR_') || STAGED_STRIPPED_ENV_KEYS.has(upper)) {
       delete childEnv[key];
     }
   }
@@ -657,11 +668,96 @@ function buildStagedChildEnv(env, root) {
   return childEnv;
 }
 
+function extractStagedTestFailureDetail(combined, maxChars = DEFAULT_TEST_DETAIL_MAX_CHARS) {
+  const text = String(combined || '').trim();
+  if (!text) return '';
+  const limit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : DEFAULT_TEST_DETAIL_MAX_CHARS;
+  if (text.length <= limit) return text;
+
+  const lines = text.split(/\r?\n/);
+  const failureBlocks = [];
+  const summaryLines = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^1\.\.\d+\s*$/.test(line) || /^# (?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/.test(line)) {
+      summaryLines.push(line);
+      continue;
+    }
+    const notOkMatch = line.match(/^(\s*)not ok\b/);
+    if (notOkMatch) {
+      const baseIndent = notOkMatch[1].length;
+      const yamlStart = `${' '.repeat(baseIndent + 2)}---`;
+      const yamlEnd = `${' '.repeat(baseIndent + 2)}...`;
+      const block = [line];
+      let j = i + 1;
+      if (j < lines.length && lines[j].trimEnd() === yamlStart) {
+        block.push(lines[j]);
+        j += 1;
+        while (j < lines.length) {
+          block.push(lines[j]);
+          if (lines[j].trimEnd() === yamlEnd) {
+            j += 1;
+            break;
+          }
+          j += 1;
+        }
+      } else {
+        while (j < lines.length && lines[j].trim() !== '' && (lines[j].match(/^(\s*)/)[1].length > baseIndent)) {
+          block.push(lines[j]);
+          j += 1;
+        }
+      }
+      failureBlocks.push(block.join('\n'));
+      i = j - 1;
+      continue;
+    }
+    if (/^\s*✖\s/.test(line)) {
+      const baseIndent = line.match(/^(\s*)/)[1].length;
+      const block = [line];
+      let j = i + 1;
+      while (j < lines.length && (lines[j].trim() === '' || lines[j].match(/^(\s*)/)[1].length > baseIndent)) {
+        if (lines[j].trim() === '' && j + 1 < lines.length && lines[j + 1].match(/^(\s*)/)[1].length <= baseIndent) break;
+        block.push(lines[j]);
+        j += 1;
+      }
+      failureBlocks.push(block.join('\n').trimEnd());
+      i = j - 1;
+    }
+  }
+
+  if (failureBlocks.length === 0) {
+    return text.slice(-limit);
+  }
+
+  const summary = summaryLines.join('\n').trim();
+  const failures = failureBlocks.join('\n').trim();
+  const combinedOut = summary ? `${failures}\n${summary}` : failures;
+  if (combinedOut.length <= limit) return combinedOut;
+
+  if (!summary || summary.length + 16 >= limit) {
+    return failures.slice(0, limit);
+  }
+  const sep = '\n...\n';
+  const budget = Math.max(0, limit - summary.length - sep.length);
+  return `${failures.slice(0, budget).trimEnd()}${sep}${summary}`;
+}
+
+function supportsTestConcurrencyFlag(nodeVersion = process.versions.node) {
+  const match = String(nodeVersion || '').trim().match(/^v?(\d+)\.(\d+)/);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (!Number.isInteger(major) || !Number.isInteger(minor)) return false;
+  return major >= 21 || (major === 20 && minor >= 10) || (major === 18 && minor >= 19);
+}
+
 function runStagedVerification({
   root,
   stagingDir,
   sortedNames,
   execPath = process.execPath,
+  nodeVersion = process.versions.node,
   env = process.env,
   checkTimeoutMs = DEFAULT_CHECK_TIMEOUT_MS,
   testTimeoutMs = DEFAULT_TEST_TIMEOUT_MS,
@@ -686,7 +782,12 @@ function runStagedVerification({
 
   const stagedTestFiles = sortedNames.filter((name) => name.endsWith('.test.cjs'));
   if (stagedTestFiles.length > 0) {
-    const testRes = spawnSyncFn(execPath, ['--test', ...stagedTestFiles], {
+    const testArgs = ['--test'];
+    if (supportsTestConcurrencyFlag(nodeVersion)) {
+      testArgs.push('--test-concurrency=1');
+    }
+    testArgs.push(...stagedTestFiles);
+    const testRes = spawnSyncFn(execPath, testArgs, {
       cwd: stagingDir,
       env: childEnv,
       encoding: 'utf8',
@@ -698,7 +799,7 @@ function runStagedVerification({
         .filter((s) => typeof s === 'string' && s.trim())
         .join('\n')
         .trim();
-      const detail = combined.slice(-1000);
+      const detail = extractStagedTestFailureDetail(combined, DEFAULT_TEST_DETAIL_MAX_CHARS);
       return { ok: false, reason: 'staged_tests_failed', detail };
     }
   }
@@ -922,6 +1023,7 @@ async function maybeUpdate({
       stagingDir,
       sortedNames: validation.sortedNames,
       execPath,
+      nodeVersion,
       env,
       checkTimeoutMs,
       testTimeoutMs,
@@ -1027,6 +1129,9 @@ module.exports = {
   readUpdateState,
   writeUpdateState,
   validateUpdatePayload,
+  buildStagedChildEnv,
+  extractStagedTestFailureDetail,
+  supportsTestConcurrencyFlag,
   checkBootHealthAndRollback,
   markUpdateHealthy,
   maybeUpdate,

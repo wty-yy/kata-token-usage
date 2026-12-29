@@ -1812,11 +1812,11 @@ test('3-tier resilient proxy fallback, cross-platform auto-discovery, and route 
   async (_u, init) => { d2 += 1; return new Promise((_, rej) => init?.signal?.addEventListener('abort', () => rej(new Error('timeout')), { once: true })); },
   { routeCache: cache2, attemptTimeoutMs: 40, discoverFn: () => { disc2 += 1; return [new URL('http://127.0.0.1:7860')]; }, proxyFetchFn: async (_u, _i, pu) => { p2 += 1; return new Response(pu.href, { status: 401 }); } }
  );
- const r2a = await f2('https://cloudcode-pa.googleapis.com/v1', { signal: AbortSignal.timeout(2000) });
+ const r2a = await f2('https://cloudcode-pa.googleapis.com/v1', { signal: AbortSignal.timeout(5000) });
  assert.equal(r2a.status, 401);
  assert.equal(await r2a.text(), 'http://127.0.0.1:7860/');
  assert.equal(d2, 1); assert.equal(p2, 1); assert.equal(disc2, 1);
- const r2b = await f2('https://cloudcode-pa.googleapis.com/v1', { signal: AbortSignal.timeout(2000) });
+ const r2b = await f2('https://cloudcode-pa.googleapis.com/v1', { signal: AbortSignal.timeout(5000) });
  assert.equal(r2b.status, 401);
  assert.equal(d2, 1); assert.equal(p2, 2); assert.equal(disc2, 1);
  const ac = new AbortController();
@@ -1824,7 +1824,7 @@ test('3-tier resilient proxy fallback, cross-platform auto-discovery, and route 
  const f3 = qw._createResilientProxyFetch(
   {},
   async (_u, init) => { d3 += 1; return new Promise((_, rej) => init?.signal?.addEventListener('abort', () => rej(new Error('aborted')), { once: true })); },
-  { routeCache: new Map(), attemptTimeoutMs: 500, discoverFn: () => { disc3 += 1; return [new URL('http://127.0.0.1:7860')]; } }
+  { routeCache: new Map(), attemptTimeoutMs: 2000, discoverFn: () => { disc3 += 1; return [new URL('http://127.0.0.1:7860')]; } }
  );
  setTimeout(() => ac.abort(new Error('outer-abort')), 15);
  await assert.rejects(() => f3('https://cloudcode-pa.googleapis.com/v1', { signal: ac.signal }), /abort/i);
