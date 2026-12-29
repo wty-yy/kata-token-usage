@@ -66,6 +66,9 @@ const CLIENT_VERSION_HEADER = 'x-token-usage-client-version';
 const GC_THRESHOLD_BYTES = 64 * 1024 * 1024;
 const GC_MIN_INTERVAL_MS = 10_000;
 const CATALOG_FILES = ['pricing-litellm.json', 'pricing-openrouter.json', 'pricing-models-dev.json'];
+const DEFAULT_ANTIGRAVITY_SYNC_TIMEOUT_MS = 180_000;
+const MIN_ANTIGRAVITY_SYNC_TIMEOUT_MS = 10_000;
+const MAX_ANTIGRAVITY_SYNC_TIMEOUT_MS = 900_000;
 
 let patchesApplied = false;
 let latestHistoryDaily = null;
@@ -96,6 +99,53 @@ function resolveTokenMonitorRoot(explicitRoot) {
   try { return path.dirname(require.resolve('token-monitor/package.json')); } catch {}
   try { return path.dirname(require.resolve('token-monitor/package.json', { paths: [process.cwd(), agentDir] })); } catch {}
   return null;
+}
+
+function resolveAntigravitySyncTimeoutMs(env = process.env) {
+  const raw = env?.TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS;
+  if (raw === undefined || raw === null) return DEFAULT_ANTIGRAVITY_SYNC_TIMEOUT_MS;
+  if (typeof raw === 'string' && raw.trim() === '') return DEFAULT_ANTIGRAVITY_SYNC_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_ANTIGRAVITY_SYNC_TIMEOUT_MS;
+  return Math.min(
+    MAX_ANTIGRAVITY_SYNC_TIMEOUT_MS,
+    Math.max(MIN_ANTIGRAVITY_SYNC_TIMEOUT_MS, Math.floor(parsed))
+  );
+}
+
+function patchAntigravitySelfSync(tmRoot) {
+  try {
+    const selfSyncMod = require(path.join(tmRoot, 'src/shared/providers/antigravity/selfSync'));
+    if (typeof selfSyncMod?.createAntigravitySelfSync !== 'function') return;
+    const origCreate = selfSyncMod.createAntigravitySelfSync;
+    if (origCreate.__tokenUsageAntigravityTimeoutPatched) return;
+    const wrappedCreate = (deps, ...rest) => {
+      const instance = origCreate(deps, ...rest);
+      if (!instance || typeof instance.maybeSyncAntigravity !== 'function') return instance;
+      const origMaybeSync = instance.maybeSyncAntigravity;
+      return {
+        ...instance,
+        async maybeSyncAntigravity(clientsCsv, logger, home, options) {
+          const nextOptions = options && typeof options === 'object' ? { ...options } : {};
+          if (nextOptions.timeoutMs === undefined || nextOptions.timeoutMs === null) {
+            nextOptions.timeoutMs = resolveAntigravitySyncTimeoutMs();
+          }
+          const result = await origMaybeSync(clientsCsv, logger, home, nextOptions);
+          if (result === false && typeof logger === 'function') {
+            try {
+              const status = deps?.selfSyncThrottle?.syncStatus?.('antigravity');
+              if (status && status.state === 'failed' && status.failureCode === 'sync-timeout') {
+                logger(`antigravity sync timed out after ${nextOptions.timeoutMs}ms (override with TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS)`);
+              }
+            } catch {}
+          }
+          return result;
+        }
+      };
+    };
+    wrappedCreate.__tokenUsageAntigravityTimeoutPatched = true;
+    selfSyncMod.createAntigravitySelfSync = wrappedCreate;
+  } catch {}
 }
 
 function collectDeadHeap() {
@@ -832,6 +882,9 @@ function applyPreloadPatches(explicitRoot, { autoUpdateEnabled = false, isOnce =
 
   const tmRoot = resolveTokenMonitorRoot(explicitRoot);
   if (tmRoot) {
+    // Must patch antigravity/selfSync BEFORE patchUsageRuntime loads collector.js,
+    // which binds createAntigravitySelfSync once at module load time.
+    patchAntigravitySelfSync(tmRoot);
     patchCursorUsageSource(tmRoot);
     patchPricingCatalog(tmRoot);
     patchUsageRuntime(tmRoot);

@@ -1180,3 +1180,144 @@ proxySrv.listen(0, '127.0.0.1', () => {
  assert.equal(res.status, 0, res.stderr);
  assert.match(res.stdout, /first-upload plan order verified/);
 });
+
+test('patchAntigravitySelfSync intercepts before collector.js loads, applies default/clamped env timeout, preserves explicit timeoutMs, and logs sync-timeout', (t) => {
+ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'token-agy-sync-timeout-'));
+ const home = path.join(root, 'home');
+ fs.mkdirSync(home, { recursive: true });
+ t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+ fs.copyFileSync(path.join(__dirname, 'run.cjs'), path.join(root, 'run.cjs'));
+ const mockPkg = path.join(root, 'node_modules/token-monitor');
+ fs.mkdirSync(path.join(mockPkg, 'src/shared/providers/antigravity'), { recursive: true });
+ fs.mkdirSync(path.join(mockPkg, 'src/shared/usage'), { recursive: true });
+ fs.writeFileSync(path.join(mockPkg, 'package.json'), '{"name":"token-monitor","version":"0.0.0"}\n');
+ fs.writeFileSync(path.join(mockPkg, 'src/shared/providers/antigravity/selfSync.js'), `
+const recorded = [];
+let nextOutcome = { result: true, status: { state: 'ok', failureCode: '' } };
+module.exports = {
+  __recorded: recorded,
+  __setNextOutcome(next) { nextOutcome = next; },
+  createAntigravitySelfSync({ selfSyncThrottle }) {
+    return {
+      async maybeSyncAntigravity(clientsCsv, logger, home = '/default-home', options = {}) {
+        recorded.push({ clientsCsv, home, timeoutMs: options.timeoutMs });
+        if (nextOutcome.status) selfSyncThrottle.__setStatus(nextOutcome.status);
+        return nextOutcome.result;
+      }
+    };
+  }
+};
+  `);
+ fs.writeFileSync(path.join(mockPkg, 'src/shared/collector.js'), `
+const { createAntigravitySelfSync } = require('./providers/antigravity/selfSync');
+let status = { state: 'idle', failureCode: '' };
+const selfSyncThrottle = {
+  __setStatus(next) { status = next; },
+  syncStatus: () => status
+};
+// Mirrors real collector.js:1088 binding createAntigravitySelfSync once at module load time.
+const { maybeSyncAntigravity } = createAntigravitySelfSync({ selfSyncThrottle, tokscaleCommand: () => ({}) });
+module.exports = {
+  startCollector(options) { return { capturedUsageOptions: options }; },
+  collectUsageOnce(options = {}) {
+    return maybeSyncAntigravity('antigravity', options.logger, options.homeDir, {
+      timeoutMs: options.selfSyncTimeoutMs
+    });
+  }
+};
+  `);
+ fs.writeFileSync(path.join(mockPkg, 'src/shared/usage/usageRuntime.js'), `
+const { startCollector } = require('../collector');
+module.exports = { createUsageRuntime: (options = {}) => startCollector(options) };
+  `);
+ const script = `
+const assert = require('node:assert/strict');
+const selfSync = require('token-monitor/src/shared/providers/antigravity/selfSync');
+const collector = require('token-monitor/src/shared/collector');
+const { createUsageRuntime } = require('token-monitor/src/shared/usage/usageRuntime');
+(async () => {
+  const rt = createUsageRuntime({ nativeRangesEnabled: true });
+  assert.equal(Object.hasOwn(rt.capturedUsageOptions, 'selfSyncTimeoutMs'), false, 'patchUsageRuntime must not set selfSyncTimeoutMs (preserves Cursor timeouts)');
+
+  const logs = [];
+  const logger = (msg) => logs.push(msg);
+
+  // Default timeout (180s) when collector passes timeoutMs: undefined
+  selfSync.__setNextOutcome({ result: true, status: { state: 'ok', failureCode: '' } });
+  assert.equal(await collector.collectUsageOnce({ logger }), true);
+  assert.equal(selfSync.__recorded.at(-1).timeoutMs, 180000);
+  assert.equal(selfSync.__recorded.at(-1).home, '/default-home');
+  assert.equal(logs.length, 0);
+
+  // Explicit caller timeoutMs is preserved
+  assert.equal(await collector.collectUsageOnce({ logger, selfSyncTimeoutMs: 42000 }), true);
+  assert.equal(selfSync.__recorded.at(-1).timeoutMs, 42000);
+
+  // Env override + min/max clamping + invalid/blank fallback
+  process.env.TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS = '240000';
+  await collector.collectUsageOnce({ logger });
+  assert.equal(selfSync.__recorded.at(-1).timeoutMs, 240000);
+
+  process.env.TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS = '500';
+  await collector.collectUsageOnce({ logger });
+  assert.equal(selfSync.__recorded.at(-1).timeoutMs, 10000);
+
+  process.env.TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS = '999999999999';
+  await collector.collectUsageOnce({ logger });
+  assert.equal(selfSync.__recorded.at(-1).timeoutMs, 900000);
+
+  for (const bad of ['', '   ', '0', '-5000', 'not-a-number', 'Infinity']) {
+    process.env.TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS = bad;
+    await collector.collectUsageOnce({ logger });
+    assert.equal(selfSync.__recorded.at(-1).timeoutMs, 180000, 'invalid value ' + JSON.stringify(bad) + ' must fall back to 180000');
+  }
+  delete process.env.TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS;
+
+  // Timeout failure emits one warning via logger
+  selfSync.__setNextOutcome({ result: false, status: { state: 'failed', failureCode: 'sync-timeout' } });
+  assert.equal(await collector.collectUsageOnce({ logger }), false);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /antigravity sync timed out after 180000ms/);
+  assert.match(logs[0], /TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS/);
+
+  // Skipped call (undefined) does not re-log stale timeout status
+  selfSync.__setNextOutcome({ result: undefined, status: null });
+  assert.equal(await collector.collectUsageOnce({ logger }), undefined);
+  assert.equal(logs.length, 1);
+
+  // Non-timeout failure does not emit duplicate timeout log
+  selfSync.__setNextOutcome({ result: false, status: { state: 'failed', failureCode: 'sync-exit-error' } });
+  assert.equal(await collector.collectUsageOnce({ logger }), false);
+  assert.equal(logs.length, 1);
+
+  console.log('antigravity selfSync timeout patch verified');
+})().catch((e) => { console.error(e); process.exitCode = 1; });
+  `;
+ const res = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', script], {
+  cwd: root,
+  env: isolatedHomeEnv(home),
+  encoding: 'utf8',
+  timeout: 10000
+ });
+ assert.equal(res.status, 0, res.stderr);
+ assert.match(res.stdout, /antigravity selfSync timeout patch verified/);
+
+ // Also verify .env override is picked up cleanly on boot
+ fs.writeFileSync(path.join(root, '.env'), 'TOKEN_MONITOR_ANTIGRAVITY_SYNC_TIMEOUT_MS=300000\n', { mode: 0o600 });
+ const envRes = spawnSync(process.execPath, ['--require', path.join(root, 'run.cjs'), '-e', `
+const assert = require('node:assert/strict');
+const selfSync = require('token-monitor/src/shared/providers/antigravity/selfSync');
+const collector = require('token-monitor/src/shared/collector');
+collector.collectUsageOnce({}).then(() => {
+  assert.equal(selfSync.__recorded.at(-1).timeoutMs, 300000);
+  console.log('dotenv antigravity timeout verified');
+}).catch((e) => { console.error(e); process.exitCode = 1; });
+  `], {
+  cwd: root,
+  env: isolatedHomeEnv(home),
+  encoding: 'utf8',
+  timeout: 10000
+ });
+ assert.equal(envRes.status, 0, envRes.stderr);
+ assert.match(envRes.stdout, /dotenv antigravity timeout verified/);
+});
