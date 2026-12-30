@@ -62,7 +62,10 @@ const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
 const CODEX_CHUNK_BYTES = 512 * 1024;
 const CODEX_MIN_LINE_BYTES = 30;
 const CODEX_MAX_LINE_BYTES = 65536;
-const CODEX_CACHE_VERSION = 3;
+const CODEX_MAX_ZST_COMPRESSED_BYTES = 64 * 1024 * 1024;
+const CODEX_MAX_ZST_DECOMPRESSED_BYTES = 160 * 1024 * 1024;
+const CODEX_CACHE_VERSION = 4;
+const CODEX_RECENT_TUR_RIDS_CAP = 64;
 const AGY_STATE_VERSION = 1;
 const MEMO_TTL_MS = 60_000;
 const OAUTH_TIMEOUT_MS = 20_000;
@@ -72,6 +75,7 @@ const RPC_TIMEOUT_MS = 5000;
 const CLI_TIMEOUT_MS = 15_000;
 
 const MARKER_TOKEN_COUNT = Buffer.from('"token_count"');
+const MARKER_TOKEN_USAGE_RECORD = Buffer.from('"token_usage_record"');
 const MARKER_SESSION_META = Buffer.from('"session_meta"');
 const MARKER_TURN_CONTEXT = Buffer.from('"turn_context"');
 const MARKER_THREAD_SETTINGS = Buffer.from('"thread_settings_applied"');
@@ -679,21 +683,88 @@ function parseTimestampSec(raw) {
   return 0;
 }
 
-function walkJsonlFiles(dir, cutoffMs, out) {
+function isCodexRolloutName(name) {
+  return name.endsWith('.jsonl') || name.endsWith('.jsonl.zst');
+}
+
+function codexRolloutStem(name) {
+  if (name.endsWith('.jsonl.zst')) return name.slice(0, -10);
+  if (name.endsWith('.jsonl')) return name.slice(0, -6);
+  return name;
+}
+
+function walkJsonlFiles(dir, cutoffMs, out, originRank = 0, allowZst = true) {
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
     const fp = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      walkJsonlFiles(fp, cutoffMs, out);
-    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+      walkJsonlFiles(fp, cutoffMs, out, originRank, allowZst);
+    } else if (entry.isFile() && isCodexRolloutName(entry.name)) {
+      const isZst = entry.name.endsWith('.jsonl.zst');
+      if (isZst && !allowZst) continue;
       let stat;
       try { stat = fs.statSync(fp); } catch { continue; }
       if (stat.mtimeMs < cutoffMs) continue;
-      out.push({ fp, mtimeMs: stat.mtimeMs, size: stat.size });
+      out.push({
+        fp,
+        dir,
+        stem: codexRolloutStem(entry.name),
+        isZst,
+        originRank,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size
+      });
     }
   }
+}
+
+function preferRolloutCandidate(incoming, existing) {
+  if (!existing) return true;
+  if (incoming.mtimeMs !== existing.mtimeMs) return incoming.mtimeMs > existing.mtimeMs;
+  if (incoming.originRank !== existing.originRank) return incoming.originRank < existing.originRank;
+  if (incoming.isZst !== existing.isZst) return !incoming.isZst;
+  return incoming.fp < existing.fp;
+}
+
+function discoverCodexRolloutFiles(codexHome, cutoffMs, allowZst = true) {
+  const raw = [];
+  walkJsonlFiles(path.join(codexHome, 'sessions'), cutoffMs, raw, 0, allowZst);
+  walkJsonlFiles(path.join(codexHome, 'archived_sessions'), cutoffMs, raw, 1, allowZst);
+
+  // Deduplicate same-directory .jsonl vs .jsonl.zst copies first.
+  const byDirStem = new Map();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    const key = `${item.dir}\0${item.stem}`;
+    if (preferRolloutCandidate(item, byDirStem.get(key))) {
+      byDirStem.set(key, item);
+    }
+  }
+
+  // Deduplicate exact rollout stem copies appearing in both sessions/ and archived_sessions/.
+  const sessionsStems = new Map();
+  const out = [];
+  for (const item of byDirStem.values()) {
+    if (item.originRank === 0) {
+      const prev = sessionsStems.get(item.stem);
+      if (preferRolloutCandidate(item, prev)) sessionsStems.set(item.stem, item);
+      out.push(item);
+    }
+  }
+  const replaceMap = new Map();
+  for (const item of byDirStem.values()) {
+    if (item.originRank !== 1) continue;
+    const activeCopy = sessionsStems.get(item.stem);
+    if (!activeCopy) {
+      out.push(item);
+    } else if (preferRolloutCandidate(item, replaceMap.get(activeCopy.fp) || activeCopy)) {
+      replaceMap.set(activeCopy.fp, item);
+    }
+  }
+  if (replaceMap.size === 0) return out;
+  return out.map((item) => replaceMap.get(item.fp) || item);
 }
 
 function findOrCreateFileWindow(fileWindows, pool, poolLabel, kind, windowMin, resetSec) {
@@ -725,12 +796,59 @@ function findOrCreateFileWindow(fileWindows, pool, poolLabel, kind, windowMin, r
   return created;
 }
 
-function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRlHint = null, winTrack = null) {
+function recordCodexDailyUsage(fileState, evSec, dateKey, deltaTokens, deltaInput, deltaCached, deltaCacheWrite, deltaOutput, deltaMessages, dayRlHint) {
+  if (!(deltaTokens > 0) || !dateKey) return;
+  if (!fileState.daily || typeof fileState.daily !== 'object') fileState.daily = {};
+  let day = fileState.daily[dateKey];
+  if (!day) {
+    day = {
+      tokens: 0,
+      messages: 0,
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      firstSec: 0,
+      lastSec: 0,
+      plan: '',
+      reset7dSec: 0,
+      perModel: {}
+    };
+    fileState.daily[dateKey] = day;
+  }
+  if (!day.firstSec || evSec < day.firstSec) day.firstSec = evSec;
+  if (evSec > (day.lastSec || 0)) day.lastSec = evSec;
+  const hintRl = dayRlHint && dayRlHint[dateKey];
+  if (hintRl) {
+    if (!day.plan && hintRl.plan) day.plan = hintRl.plan;
+    if (!day.reset7dSec && hintRl.reset7dSec) day.reset7dSec = hintRl.reset7dSec;
+  }
+  day.tokens += deltaTokens;
+  day.messages += deltaMessages;
+  day.inputTokens += deltaInput;
+  day.cacheReadTokens += deltaCached;
+  day.cacheWriteTokens += deltaCacheWrite;
+  day.outputTokens += deltaOutput;
+  const modelName = fileState.currentModel || 'codex-unknown';
+  let pm = day.perModel[modelName];
+  if (!pm) {
+    pm = { tokens: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
+    day.perModel[modelName] = pm;
+  }
+  pm.tokens += deltaTokens;
+  pm.inputTokens += deltaInput;
+  pm.cacheReadTokens += deltaCached;
+  pm.cacheWriteTokens += deltaCacheWrite;
+  pm.outputTokens += deltaOutput;
+}
+
+function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRlHint = null, winTrack = null, turRidSet = null) {
   const hasTok = lineBuf.includes(MARKER_TOKEN_COUNT);
-  const hasMeta = !hasTok && lineBuf.includes(MARKER_SESSION_META);
-  const hasTurn = !hasTok && !hasMeta && lineBuf.includes(MARKER_TURN_CONTEXT);
-  const hasSettings = !hasTok && !hasMeta && !hasTurn && lineBuf.includes(MARKER_THREAD_SETTINGS);
-  if (!hasTok && !hasMeta && !hasTurn && !hasSettings) return;
+  const hasTur = !hasTok && lineBuf.includes(MARKER_TOKEN_USAGE_RECORD);
+  const hasMeta = !hasTok && !hasTur && lineBuf.includes(MARKER_SESSION_META);
+  const hasTurn = !hasTok && !hasTur && !hasMeta && lineBuf.includes(MARKER_TURN_CONTEXT);
+  const hasSettings = !hasTok && !hasTur && !hasMeta && !hasTurn && lineBuf.includes(MARKER_THREAD_SETTINGS);
+  if (!hasTok && !hasTur && !hasMeta && !hasTurn && !hasSettings) return;
 
   let obj;
   try {
@@ -768,6 +886,62 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRl
     return;
   }
 
+  if (obj.type === 'token_usage_record') {
+    const evSec = parseTimestampSec(obj.timestamp);
+    if (evSec <= 0) return;
+    if (!fileState.firstSec || evSec < fileState.firstSec) fileState.firstSec = evSec;
+    if (!fileState.lastSec || evSec > fileState.lastSec) fileState.lastSec = evSec;
+
+    const rid = typeof obj.payload?.response_id === 'string' ? obj.payload.response_id.trim() : '';
+    if (rid) {
+      if (turRidSet) {
+        if (turRidSet.has(rid)) return;
+        turRidSet.add(rid);
+      }
+      if (!Array.isArray(fileState.recentTurRids)) fileState.recentTurRids = [];
+      if (!turRidSet && fileState.recentTurRids.includes(rid)) return;
+      fileState.recentTurRids.push(rid);
+      if (fileState.recentTurRids.length > CODEX_RECENT_TUR_RIDS_CAP) fileState.recentTurRids.shift();
+    }
+
+    const u = obj.payload?.usage;
+    if (!u || typeof u !== 'object') return;
+    const inTok = Math.max(0, Number(u.input_tokens) || 0);
+    const cachedTok = Math.min(inTok, Math.max(0, Number(u.cached_input_tokens) || 0));
+    const nonCachedIn = Math.max(0, inTok - cachedTok);
+    const cacheWriteTok = Math.max(0, Number(u.cache_write_input_tokens) || 0);
+    const outTok = Math.max(0, Number(u.output_tokens) || 0);
+    const partsTotal = inTok + outTok + cacheWriteTok;
+    if (partsTotal <= 0) return;
+
+    const dateKey = localDateKey(evSec * 1000, timeZone);
+    recordCodexDailyUsage(fileState, evSec, dateKey, partsTotal, nonCachedIn, cachedTok, cacheWriteTok, outTok, 1, dayRlHint);
+
+    const rawTotal = Number(u.total_tokens);
+    fileState.lastTurUsageTotal = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : partsTotal;
+    const wUnits = weightedUnits({
+      inputTokens: nonCachedIn,
+      cacheReadTokens: cachedTok,
+      cacheWriteTokens: cacheWriteTok,
+      outputTokens: outTok
+    }) || partsTotal;
+    if (!fileState.lastTurPendingWin || typeof fileState.lastTurPendingWin !== 'object') {
+      fileState.lastTurPendingWin = { tokens: 0, messages: 0, perDay: {} };
+    }
+    fileState.lastTurPendingWin.tokens += partsTotal;
+    fileState.lastTurPendingWin.messages += 1;
+    if (dateKey) {
+      let db = fileState.lastTurPendingWin.perDay[dateKey];
+      if (!db) {
+        db = { tokens: 0, weight: 0 };
+        fileState.lastTurPendingWin.perDay[dateKey] = db;
+      }
+      db.tokens += partsTotal;
+      db.weight += wUnits;
+    }
+    return;
+  }
+
   if (obj.type !== 'event_msg' || obj.payload?.type !== 'token_count') return;
 
   const evSec = parseTimestampSec(obj.timestamp);
@@ -782,56 +956,126 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRl
   let deltaOutput = 0;
   let deltaWeight = 0;
   let deltaMessages = 0;
+  let pendingTurWin = null;
   const info = obj.payload.info;
   if (info && typeof info === 'object') {
     const tot = info.total_token_usage;
     const last = info.last_token_usage;
     const totTotal = Number(tot?.total_tokens);
-    const lastTotal = Number(last?.total_tokens);
+    const totIn = Math.max(0, Number(tot?.input_tokens) || 0);
+    const totCached = Math.min(totIn, Math.max(0, Number(tot?.cached_input_tokens) || 0));
+    const totCacheWrite = Math.max(0, Number(tot?.cache_write_input_tokens) || 0);
+    const totOut = Math.max(0, Number(tot?.output_tokens) || 0);
+    const totSig = tot
+      ? `${totIn}:${totCached}:${totCacheWrite}:${totOut}:${Number.isFinite(totTotal) ? totTotal : ''}`
+      : '';
+
+    const lastIn = Math.max(0, Number(last?.input_tokens) || 0);
+    const lastCached = Math.min(lastIn, Math.max(0, Number(last?.cached_input_tokens) || 0));
+    const lastCacheWrite = Math.max(0, Number(last?.cache_write_input_tokens) || 0);
+    const lastOut = Math.max(0, Number(last?.output_tokens) || 0);
+    const lastPartsTotal = lastIn + lastOut + lastCacheWrite;
+    const lastRawTotal = Number(last?.total_tokens);
+    const lastAnchorTotal = Number.isFinite(lastRawTotal) && lastRawTotal > 0 ? lastRawTotal : lastPartsTotal;
 
     const applyLast = () => {
-      deltaTokens = lastTotal;
-      const inTok = Math.max(0, Number(last.input_tokens) || 0);
-      deltaCached = Math.min(inTok, Math.max(0, Number(last.cached_input_tokens) || 0));
-      deltaInput = Math.max(0, inTok - deltaCached);
-      deltaCacheWrite = Math.max(0, Number(last.cache_write_input_tokens) || 0);
-      deltaOutput = Math.max(0, Number(last.output_tokens) || 0);
+      deltaTokens = lastPartsTotal;
+      deltaCached = lastCached;
+      deltaInput = Math.max(0, lastIn - lastCached);
+      deltaCacheWrite = lastCacheWrite;
+      deltaOutput = lastOut;
       deltaMessages = 1;
     };
 
-    if (Number.isFinite(totTotal) && totTotal >= 0) {
-      const totIn = Math.max(0, Number(tot.input_tokens) || 0);
-      const totCached = Math.min(totIn, Math.max(0, Number(tot.cached_input_tokens) || 0));
-      const totCacheWrite = Math.max(0, Number(tot.cache_write_input_tokens) || 0);
-      const totOut = Math.max(0, Number(tot.output_tokens) || 0);
-      if (totTotal > fileState.lastTotalTokens) {
-        const diffTotal = totTotal - fileState.lastTotalTokens;
-        if (last && Number.isFinite(lastTotal) && lastTotal > 0 && Math.abs(diffTotal - lastTotal) <= 5) {
-          applyLast();
-        } else {
-          deltaTokens = diffTotal;
-          const dIn = Math.max(0, totIn - (fileState.lastTotalInput || 0));
-          deltaCached = Math.min(dIn, Math.max(0, totCached - (fileState.lastTotalCached || 0)));
-          deltaInput = Math.max(0, dIn - deltaCached);
-          deltaCacheWrite = Math.max(0, totCacheWrite - (fileState.lastTotalCacheWrite || 0));
-          deltaOutput = Math.max(0, totOut - (fileState.lastTotalOutput || 0));
-          deltaMessages = 1;
-        }
-        fileState.lastTotalTokens = totTotal;
-        fileState.lastTotalInput = totIn;
-        fileState.lastTotalCached = totCached;
-        fileState.lastTotalCacheWrite = totCacheWrite;
-        fileState.lastTotalOutput = totOut;
-      } else if (totTotal < fileState.lastTotalTokens) {
-        if (last && Number.isFinite(lastTotal) && lastTotal > 0) applyLast();
-        fileState.lastTotalTokens = totTotal;
-        fileState.lastTotalInput = totIn;
-        fileState.lastTotalCached = totCached;
-        fileState.lastTotalCacheWrite = totCacheWrite;
-        fileState.lastTotalOutput = totOut;
+    const updateTotals = () => {
+      fileState.lastTotalTokens = totTotal;
+      fileState.lastTotalInput = totIn;
+      fileState.lastTotalCached = totCached;
+      fileState.lastTotalCacheWrite = totCacheWrite;
+      fileState.lastTotalOutput = totOut;
+    };
+
+    const pairedTur = Boolean(
+      fileState.lastTurUsageTotal > 0
+      && last
+      && ((Number.isFinite(lastRawTotal) && lastRawTotal === fileState.lastTurUsageTotal)
+        || lastPartsTotal === fileState.lastTurUsageTotal)
+    );
+    if (pairedTur) {
+      fileState.lastTurUsageTotal = 0;
+      pendingTurWin = fileState.lastTurPendingWin || null;
+      fileState.lastTurPendingWin = null;
+      if (Number.isFinite(totTotal) && totTotal >= 0) {
+        if (!fileState.seenTokenCount || totTotal > fileState.lastTotalTokens) updateTotals();
+        fileState.seenTokenCount = true;
+        fileState.lastTotalSig = totSig;
       }
-    } else if (last && Number.isFinite(lastTotal) && lastTotal > 0) {
-      applyLast();
+    } else {
+      fileState.lastTurUsageTotal = 0;
+      if (fileState.lastTurPendingWin) {
+        pendingTurWin = fileState.lastTurPendingWin;
+        fileState.lastTurPendingWin = null;
+      }
+      const isDuplicateSnapshot = Boolean(fileState.seenTokenCount && totSig && totSig === fileState.lastTotalSig);
+      if (!isDuplicateSnapshot) {
+        if (last && typeof last === 'object') {
+          const isTrueReset = Number.isFinite(totTotal)
+            && totTotal >= 0
+            && totTotal < fileState.lastTotalTokens
+            && lastAnchorTotal > 0
+            && totTotal <= lastAnchorTotal + 5;
+          if (lastPartsTotal > 0) {
+            if (!fileState.seenTokenCount || !Number.isFinite(totTotal) || isTrueReset) {
+              applyLast();
+            } else if (totTotal > fileState.lastTotalTokens) {
+              const diffTotal = totTotal - fileState.lastTotalTokens;
+              if (diffTotal < lastPartsTotal) {
+                deltaTokens = diffTotal;
+                const dIn = Math.max(0, totIn - (fileState.lastTotalInput || 0));
+                deltaCached = Math.min(dIn, Math.max(0, totCached - (fileState.lastTotalCached || 0)));
+                deltaInput = Math.max(0, dIn - deltaCached);
+                deltaCacheWrite = Math.max(0, totCacheWrite - (fileState.lastTotalCacheWrite || 0));
+                deltaOutput = Math.max(0, totOut - (fileState.lastTotalOutput || 0));
+                deltaMessages = 1;
+              } else {
+                applyLast();
+              }
+            }
+          }
+          if (Number.isFinite(totTotal) && totTotal >= 0) {
+            if (!fileState.seenTokenCount || totTotal > fileState.lastTotalTokens || isTrueReset) {
+              updateTotals();
+            }
+            fileState.seenTokenCount = true;
+            fileState.lastTotalSig = totSig;
+          }
+        } else if (Number.isFinite(totTotal) && totTotal >= 0) {
+          if (!fileState.seenTokenCount) {
+            const totParts = totIn + totOut + totCacheWrite;
+            if (totParts > 0 || totTotal > 0) {
+              deltaTokens = totParts > 0 ? totParts : totTotal;
+              deltaCached = totCached;
+              deltaInput = Math.max(0, totIn - totCached);
+              deltaCacheWrite = totCacheWrite;
+              deltaOutput = totOut;
+              deltaMessages = 1;
+            }
+            updateTotals();
+            fileState.seenTokenCount = true;
+            fileState.lastTotalSig = totSig;
+          } else if (totTotal > fileState.lastTotalTokens) {
+            deltaTokens = totTotal - fileState.lastTotalTokens;
+            const dIn = Math.max(0, totIn - (fileState.lastTotalInput || 0));
+            deltaCached = Math.min(dIn, Math.max(0, totCached - (fileState.lastTotalCached || 0)));
+            deltaInput = Math.max(0, dIn - deltaCached);
+            deltaCacheWrite = Math.max(0, totCacheWrite - (fileState.lastTotalCacheWrite || 0));
+            deltaOutput = Math.max(0, totOut - (fileState.lastTotalOutput || 0));
+            deltaMessages = 1;
+            updateTotals();
+            fileState.lastTotalSig = totSig;
+          }
+        }
+      }
     }
   }
 
@@ -843,51 +1087,7 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRl
       cacheWriteTokens: deltaCacheWrite,
       outputTokens: deltaOutput
     }) || deltaTokens;
-
-    if (dateKey) {
-      if (!fileState.daily || typeof fileState.daily !== 'object') fileState.daily = {};
-      let day = fileState.daily[dateKey];
-      if (!day) {
-        day = {
-          tokens: 0,
-          messages: 0,
-          inputTokens: 0,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          outputTokens: 0,
-          firstSec: 0,
-          lastSec: 0,
-          plan: '',
-          reset7dSec: 0,
-          perModel: {}
-        };
-        fileState.daily[dateKey] = day;
-      }
-      if (!day.firstSec || evSec < day.firstSec) day.firstSec = evSec;
-      if (evSec > (day.lastSec || 0)) day.lastSec = evSec;
-      const hintRl = dayRlHint && dayRlHint[dateKey];
-      if (hintRl) {
-        if (!day.plan && hintRl.plan) day.plan = hintRl.plan;
-        if (!day.reset7dSec && hintRl.reset7dSec) day.reset7dSec = hintRl.reset7dSec;
-      }
-      day.tokens += deltaTokens;
-      day.messages += deltaMessages;
-      day.inputTokens += deltaInput;
-      day.cacheReadTokens += deltaCached;
-      day.cacheWriteTokens += deltaCacheWrite;
-      day.outputTokens += deltaOutput;
-      const modelName = fileState.currentModel || 'codex-unknown';
-      let pm = day.perModel[modelName];
-      if (!pm) {
-        pm = { tokens: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 };
-        day.perModel[modelName] = pm;
-      }
-      pm.tokens += deltaTokens;
-      pm.inputTokens += deltaInput;
-      pm.cacheReadTokens += deltaCached;
-      pm.cacheWriteTokens += deltaCacheWrite;
-      pm.outputTokens += deltaOutput;
-    }
+    recordCodexDailyUsage(fileState, evSec, dateKey, deltaTokens, deltaInput, deltaCached, deltaCacheWrite, deltaOutput, deltaMessages, dayRlHint);
   }
 
   const rl = obj.payload.rate_limits;
@@ -978,6 +1178,19 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRl
     }
     if (!w.firstObservedSec || evSec < w.firstObservedSec) w.firstObservedSec = evSec;
     if (evSec > w.observedAtSec) w.observedAtSec = evSec;
+    if (pendingTurWin && pendingTurWin.tokens > 0) {
+      w.tokens += pendingTurWin.tokens;
+      w.messages += pendingTurWin.messages;
+      for (const [pd, db] of Object.entries(pendingTurWin.perDay || {})) {
+        let dayBucket = w.perDay[pd];
+        if (!dayBucket) {
+          dayBucket = { tokens: 0, weight: 0 };
+          w.perDay[pd] = dayBucket;
+        }
+        dayBucket.tokens += db.tokens;
+        dayBucket.weight += db.weight;
+      }
+    }
     if (deltaTokens > 0) {
       w.tokens += deltaTokens;
       w.messages += deltaMessages;
@@ -992,6 +1205,112 @@ function processCodexLine(lineBuf, fileState, nowSec, cutoffSec, timeZone, dayRl
   }
 }
 
+function createFreshCodexFileState(stat) {
+  return {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    byteOffset: 0,
+    accountKey: '',
+    createdSec: 0,
+    initialPlan: '',
+    plan: '',
+    currentModel: '',
+    firstSec: 0,
+    lastSec: 0,
+    seenTokenCount: false,
+    lastTotalTokens: 0,
+    lastTotalInput: 0,
+    lastTotalCached: 0,
+    lastTotalCacheWrite: 0,
+    lastTotalOutput: 0,
+    lastTotalSig: '',
+    lastTurUsageTotal: 0,
+    lastTurPendingWin: null,
+    recentTurRids: [],
+    daily: {},
+    windows: {}
+  };
+}
+
+function finalizeCodexFileWindows(fileState, nowSec, cutoffSec) {
+  for (const [k, w] of Object.entries(fileState.windows)) {
+    if (w.resetSec < cutoffSec || w.resetSec > nowSec + FUTURE_MAX_SEC) {
+      delete fileState.windows[k];
+      continue;
+    }
+    const wStartSec = w.resetSec - w.windowMin * 60;
+    const wRefillSec = validRefillSec(w.refillAtSec, wStartSec, w.resetSec);
+    const wRefillDtMin = refillDtMinForWindow(wStartSec, wRefillSec, w.windowMin);
+    w.refillAtSec = wRefillSec;
+    w.pts = normalizePoints(w.pts, w.windowMin, maxPtsForKind(w.kind), wRefillDtMin);
+    if (w.pts.length === 0) delete fileState.windows[k];
+  }
+}
+
+function scanCodexZstFile(fp, stat, zstdDecompressFn, nowSec, cutoffSec, timeZone, zstLimits = null) {
+  if (typeof zstdDecompressFn !== 'function') return null;
+  const maxCompressed = (zstLimits && Number.isFinite(zstLimits.maxCompressedBytes) && zstLimits.maxCompressedBytes > 0)
+    ? zstLimits.maxCompressedBytes
+    : CODEX_MAX_ZST_COMPRESSED_BYTES;
+  const maxDecompressed = (zstLimits && Number.isFinite(zstLimits.maxDecompressedBytes) && zstLimits.maxDecompressedBytes > 0)
+    ? zstLimits.maxDecompressedBytes
+    : CODEX_MAX_ZST_DECOMPRESSED_BYTES;
+  if (stat.size > maxCompressed) return createFreshCodexFileState(stat);
+
+  let compressed;
+  try {
+    compressed = fs.readFileSync(fp);
+  } catch {
+    return null;
+  }
+  if (compressed.length > maxCompressed) return createFreshCodexFileState(stat);
+
+  let rawBuf;
+  try {
+    rawBuf = zstdDecompressFn(compressed, { maxOutputLength: maxDecompressed });
+  } catch {
+    return createFreshCodexFileState(stat);
+  }
+  if (!Buffer.isBuffer(rawBuf)) {
+    if (rawBuf instanceof Uint8Array) rawBuf = Buffer.from(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+    else return createFreshCodexFileState(stat);
+  }
+  if (rawBuf.length > maxDecompressed) return createFreshCodexFileState(stat);
+
+  const fileState = createFreshCodexFileState(stat);
+  const dayRlHint = {};
+  const winTrack = new Map();
+  const turRidSet = new Set();
+
+  let pos = 0;
+  const len = rawBuf.length;
+  while (pos < len) {
+    let nl = rawBuf.indexOf(10, pos);
+    const isEof = nl === -1;
+    if (isEof) nl = len;
+    const segLen = nl - pos;
+    if (segLen >= CODEX_MIN_LINE_BYTES && segLen <= CODEX_MAX_LINE_BYTES) {
+      const slice = rawBuf.subarray(pos, nl);
+      if (!isEof) {
+        processCodexLine(slice, fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack, turRidSet);
+      } else {
+        let validTail = false;
+        try { JSON.parse(slice.toString('utf8')); validTail = true; } catch {}
+        if (validTail) {
+          processCodexLine(slice, fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack, turRidSet);
+        }
+      }
+    }
+    pos = nl + 1;
+  }
+
+  finalizeCodexFileWindows(fileState, nowSec, cutoffSec);
+  fileState.mtimeMs = stat.mtimeMs;
+  fileState.size = stat.size;
+  fileState.byteOffset = 0;
+  return fileState;
+}
+
 function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSec, timeZone) {
   let startOffset = 0;
   let fileState;
@@ -1001,31 +1320,18 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
     if (!fileState.daily || typeof fileState.daily !== 'object') fileState.daily = {};
     if (!Number.isFinite(fileState.createdSec)) fileState.createdSec = 0;
     if (typeof fileState.initialPlan !== 'string') fileState.initialPlan = '';
+    if (typeof fileState.seenTokenCount !== 'boolean') fileState.seenTokenCount = (fileState.lastTotalTokens || 0) > 0;
+    if (typeof fileState.lastTotalSig !== 'string') fileState.lastTotalSig = '';
+    if (!Number.isFinite(fileState.lastTurUsageTotal)) fileState.lastTurUsageTotal = 0;
+    if (!Array.isArray(fileState.recentTurRids)) fileState.recentTurRids = [];
   } else {
-    fileState = {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      byteOffset: 0,
-      accountKey: '',
-      createdSec: 0,
-      initialPlan: '',
-      plan: '',
-      currentModel: '',
-      firstSec: 0,
-      lastSec: 0,
-      lastTotalTokens: 0,
-      lastTotalInput: 0,
-      lastTotalCached: 0,
-      lastTotalCacheWrite: 0,
-      lastTotalOutput: 0,
-      daily: {},
-      windows: {}
-    };
+    fileState = createFreshCodexFileState(stat);
   }
 
   let fd;
   const dayRlHint = {};
   const winTrack = new Map();
+  const turRidSet = new Set(fileState.recentTurRids);
   try {
     fd = fs.openSync(fp, 'r');
     let filePos = startOffset;
@@ -1050,13 +1356,13 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
             const totalLen = carry.length + segLen;
             if (totalLen >= CODEX_MIN_LINE_BYTES && totalLen <= CODEX_MAX_LINE_BYTES) {
               const joined = Buffer.concat([carry, readBuf.subarray(lineStart, nl)], totalLen);
-              processCodexLine(joined, fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack);
+              processCodexLine(joined, fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack, turRidSet);
             }
           }
           carry = null;
           carryOversized = false;
         } else if (segLen >= CODEX_MIN_LINE_BYTES && segLen <= CODEX_MAX_LINE_BYTES) {
-          processCodexLine(readBuf.subarray(lineStart, nl), fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack);
+          processCodexLine(readBuf.subarray(lineStart, nl), fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack, turRidSet);
         }
 
         lastCompleteOffset = filePos + nl + 1;
@@ -1091,23 +1397,12 @@ function scanCodexFileIncremental(fp, stat, prevEntry, readBuf, nowSec, cutoffSe
         validTail = true;
       } catch {}
       if (validTail) {
-        processCodexLine(carry, fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack);
+        processCodexLine(carry, fileState, nowSec, cutoffSec, timeZone, dayRlHint, winTrack, turRidSet);
         lastCompleteOffset = filePos;
       }
     }
 
-    for (const [k, w] of Object.entries(fileState.windows)) {
-      if (w.resetSec < cutoffSec || w.resetSec > nowSec + FUTURE_MAX_SEC) {
-        delete fileState.windows[k];
-        continue;
-      }
-      const wStartSec = w.resetSec - w.windowMin * 60;
-      const wRefillSec = validRefillSec(w.refillAtSec, wStartSec, w.resetSec);
-      const wRefillDtMin = refillDtMinForWindow(wStartSec, wRefillSec, w.windowMin);
-      w.refillAtSec = wRefillSec;
-      w.pts = normalizePoints(w.pts, w.windowMin, maxPtsForKind(w.kind), wRefillDtMin);
-      if (w.pts.length === 0) delete fileState.windows[k];
-    }
+    finalizeCodexFileWindows(fileState, nowSec, cutoffSec);
 
     fileState.mtimeMs = stat.mtimeMs;
     fileState.size = stat.size;
@@ -1129,8 +1424,11 @@ function loadCodexCache(stateDir, mem) {
     return { cache: mem.codexCache, cacheFile };
   }
   let cache = stamp ? readJsonSafe(cacheFile, null) : null;
+  const prevKnownAccounts = (cache && cache.knownAccounts && typeof cache.knownAccounts === 'object')
+    ? { ...cache.knownAccounts }
+    : {};
   if (!cache || cache.version !== CODEX_CACHE_VERSION || !cache.files || typeof cache.files !== 'object') {
-    cache = { version: CODEX_CACHE_VERSION, knownAccounts: {}, files: {} };
+    cache = { version: CODEX_CACHE_VERSION, knownAccounts: prevKnownAccounts, files: {} };
   }
   if (!cache.knownAccounts || typeof cache.knownAccounts !== 'object') {
     cache.knownAccounts = {};
@@ -1391,25 +1689,39 @@ function ensureCodexCacheScanned(options = {}) {
   const stateDir = defaultStateDir(options);
   const mem = getMemState(stateDir);
   const codexHome = options.codexHome || resolveCodexHome(options);
-  const sessionsDir = path.join(codexHome, 'sessions');
+  const zstdDecompressFn = Object.prototype.hasOwnProperty.call(options, 'zstdDecompressSync')
+    ? (typeof options.zstdDecompressSync === 'function' ? options.zstdDecompressSync : null)
+    : (typeof zlib.zstdDecompressSync === 'function' ? zlib.zstdDecompressSync : null);
+  const zstLimits = {
+    maxCompressedBytes: Number.isFinite(options.maxZstCompressedBytes) && options.maxZstCompressedBytes > 0
+      ? options.maxZstCompressedBytes
+      : CODEX_MAX_ZST_COMPRESSED_BYTES,
+    maxDecompressedBytes: Number.isFinite(options.maxZstDecompressedBytes) && options.maxZstDecompressedBytes > 0
+      ? options.maxZstDecompressedBytes
+      : CODEX_MAX_ZST_DECOMPRESSED_BYTES
+  };
 
   const authInfo = readCodexAuth(codexHome, nowSec);
   const { cache, cacheFile } = loadCodexCache(stateDir, mem);
 
-  const liveFiles = [];
-  walkJsonlFiles(sessionsDir, dailyCutoffMs, liveFiles);
+  const liveFiles = discoverCodexRolloutFiles(codexHome, dailyCutoffMs, Boolean(zstdDecompressFn));
   const liveSet = new Set();
   let filesChanged = false;
   let cacheDirty = false;
   let readBuf = null;
 
   for (let i = 0; i < liveFiles.length; i += 1) {
-    const { fp, mtimeMs, size } = liveFiles[i];
+    const { fp, isZst, mtimeMs, size } = liveFiles[i];
     liveSet.add(fp);
     const prev = cache.files[fp];
     if (prev && prev.mtimeMs === mtimeMs && prev.size === size) continue;
-    if (!readBuf) readBuf = Buffer.allocUnsafe(CODEX_CHUNK_BYTES);
-    const updated = scanCodexFileIncremental(fp, { mtimeMs, size }, prev, readBuf, nowSec, cutoffSec, timeZone);
+    let updated;
+    if (isZst) {
+      updated = scanCodexZstFile(fp, { mtimeMs, size }, zstdDecompressFn, nowSec, cutoffSec, timeZone, zstLimits);
+    } else {
+      if (!readBuf) readBuf = Buffer.allocUnsafe(CODEX_CHUNK_BYTES);
+      updated = scanCodexFileIncremental(fp, { mtimeMs, size }, prev, readBuf, nowSec, cutoffSec, timeZone);
+    }
     if (updated) {
       cache.files[fp] = updated;
       filesChanged = true;

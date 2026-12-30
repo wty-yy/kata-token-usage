@@ -1097,7 +1097,8 @@ test('collectCodexAccountDaily handles multi-account attribution, thread_setting
  assert.equal(openCalls, 0, 'scanCodexQuotaWindows must reuse mem.codexCache with 0 file opens');
  assert.equal(qwRes.windows.every((w) => w.resetSec >= nowSec - 60 * 86400), true, '90d-old window must be pruned from quotaWindows');
  const diskCache1 = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
- assert.equal(diskCache1.version, 3);
+ assert.equal(diskCache1.version, qw.CODEX_CACHE_VERSION);
+ assert.equal(qw.CODEX_CACHE_VERSION, 4);
  assert.equal(diskCache1.knownAccounts[keyA].hint, 'co***ha@example.com');
  assert.equal(diskCache1.knownAccounts[keyA].plan, 'Pro');
  assert.ok(diskCache1.knownAccounts[keyA].planSec > 0);
@@ -2399,4 +2400,430 @@ test('AGY Desktop Hub direct RPC fallback recovers from legacy missing --csrf_to
  // Verify RPC call contracts
  assert.ok(seenCalls.some((c) => c.method === 'RetrieveUserQuotaSummary' && c.body?.forceRefresh === true && c.proto === '1'));
  assert.ok(seenCalls.some((c) => c.method === 'GetUserStatus' && c.body?.metadata?.ideName === 'antigravity' && c.proto === '1'));
+});
+
+test('Codex scanner supports .jsonl.zst and archived_sessions, deduplicates copies, handles rotation/O(1) skip/v4 upgrade, and tolerates missing zstd', (t) => {
+ const zlib = require('node:zlib');
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-codex-zst-')));
+ const stateDir = path.join(home, 'state');
+ const codexHome = path.join(home, '.codex');
+ const sessDir = path.join(codexHome, 'sessions', '2026', '12');
+ const archDir = path.join(codexHome, 'archived_sessions');
+ fs.mkdirSync(sessDir, { recursive: true });
+ fs.mkdirSync(archDir, { recursive: true });
+ fs.mkdirSync(stateDir, { recursive: true });
+ t.after(() => {
+  qw.resetMemoryCaches(stateDir);
+  fs.rmSync(home, { recursive: true, force: true });
+ });
+
+ const uuid = 'f1f2f3f4-1111-4222-8333-abcdef012345';
+ const acctKey = qw.codexAccountKey(uuid);
+ const legacyKey = qw.codexAccountKey('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee');
+ const nowSec = Math.floor(Date.UTC(2026, 11, 30, 10, 0, 0) / 1000);
+ const nowMs = nowSec * 1000;
+ const reset7d = nowSec + 5 * 86400;
+
+ // Seed a v3 disk cache with a preserved knownAccounts entry + stale file entry
+ const cachePath = path.join(stateDir, 'quota-codex-cache.json');
+ fs.writeFileSync(cachePath, JSON.stringify({
+  version: 3,
+  knownAccounts: { [legacyKey]: { hint: 'le***cy@example.com', plan: 'Pro', planSec: nowSec - 86400 } },
+  files: { '/stale/v3-file.jsonl': { mtimeMs: 1, size: 1 } }
+ }));
+
+ const mkLines = (iso, model, inTok, outTok, rl = null) => [
+  JSON.stringify({ type: 'session_meta', timestamp: iso, payload: { creator_account_id: uuid } }),
+  JSON.stringify({ type: 'turn_context', timestamp: iso, payload: { model } }),
+  JSON.stringify({
+   type: 'event_msg',
+   timestamp: iso,
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: inTok, cached_input_tokens: 0, output_tokens: outTok, total_tokens: inTok + outTok },
+     last_token_usage: { input_tokens: inTok, cached_input_tokens: 0, output_tokens: outTok, total_tokens: inTok + outTok }
+    },
+    rate_limits: rl
+   }
+  })
+ ].join('\n') + '\n';
+
+ const rlProLite7d = {
+  limit_id: 'codex',
+  limit_name: null,
+  primary: { used_percent: 41, window_minutes: 10080, resets_at: reset7d },
+  secondary: null,
+  plan_type: 'prolite'
+ };
+
+ // 1) Active uncompressed rollout in sessions/ (2026-12-28: 10,000 tokens)
+ const activeFile = path.join(sessDir, 'rollout-2026-12-28T10-00-00-0001.jsonl');
+ fs.writeFileSync(activeFile, mkLines('2026-12-28T02:00:00Z', 'gpt-6.2-sol', 9000, 1000));
+
+ // 2) Compressed .jsonl.zst in sessions/ (2026-12-20: 25,000 tokens)
+ const sessZst = path.join(sessDir, 'rollout-2026-12-20T10-00-00-0002.jsonl.zst');
+ fs.writeFileSync(sessZst, zlib.zstdCompressSync(Buffer.from(mkLines('2026-12-20T02:00:00Z', 'gpt-6.2-sol', 20000, 5000))));
+
+ // 3) Archived .jsonl in archived_sessions/ (2026-12-18: 12,000 tokens)
+ const archJsonl = path.join(archDir, 'rollout-2026-12-18T10-00-00-0003.jsonl');
+ fs.writeFileSync(archJsonl, mkLines('2026-12-18T02:00:00Z', 'gpt-6.2-sol', 10000, 2000));
+
+ // 4) Archived .jsonl.zst with Pro Lite 7d-only quota window (2026-12-29: 30,000 tokens)
+ const archZst = path.join(archDir, 'rollout-2026-12-29T10-00-00-0004.jsonl.zst');
+ fs.writeFileSync(archZst, zlib.zstdCompressSync(Buffer.from(mkLines('2026-12-29T02:00:00Z', 'gpt-6.2-sol', 25000, 5000, rlProLite7d))));
+
+ // 5) Duplicate copies: same-dir .jsonl + .jsonl.zst AND sessions/ + archived_sessions/ (must NOT double-count!)
+ const dupContent = mkLines('2026-12-21T02:00:00Z', 'gpt-6.2-sol', 7000, 1000);
+ const dupSessJsonl = path.join(sessDir, 'rollout-2026-12-21T10-00-00-0005.jsonl');
+ const dupSessZst = path.join(sessDir, 'rollout-2026-12-21T10-00-00-0005.jsonl.zst');
+ const dupArchZst = path.join(archDir, 'rollout-2026-12-21T10-00-00-0005.jsonl.zst');
+ fs.writeFileSync(dupSessJsonl, dupContent);
+ fs.writeFileSync(dupSessZst, zlib.zstdCompressSync(Buffer.from(dupContent)));
+ fs.writeFileSync(dupArchZst, zlib.zstdCompressSync(Buffer.from(dupContent)));
+ const tSame = (nowSec - 100);
+ fs.utimesSync(dupSessJsonl, tSame, tSame);
+ fs.utimesSync(dupSessZst, tSame, tSame);
+ fs.utimesSync(dupArchZst, tSame, tSame);
+
+ // 6) Corrupt .jsonl.zst must be skipped without crashing and negative-cached in O(1) until modified
+ const corruptZst = path.join(archDir, 'rollout-2026-12-19T10-00-00-corrupt.jsonl.zst');
+ fs.writeFileSync(corruptZst, Buffer.from('not-valid-zstd-bytes'));
+
+ const env = makeIsolatedEnv(home);
+ let zstdCalls = 0;
+ let lastMaxOutputLength = 0;
+ const spyZstd = (buf, opts) => {
+  zstdCalls += 1;
+  if (opts && Number.isFinite(opts.maxOutputLength)) lastMaxOutputLength = opts.maxOutputLength;
+  return zlib.zstdDecompressSync(buf, opts);
+ };
+
+ const daily1 = qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir, env, nowMs, timeZone: 'Asia/Shanghai', zstdDecompressSync: spyZstd
+ });
+ assert.equal(daily1.dailyByDate.get('2026-12-28')[acctKey].tokens, 10000);
+ assert.equal(daily1.dailyByDate.get('2026-12-20')[acctKey].tokens, 25000);
+ assert.equal(daily1.dailyByDate.get('2026-12-18')[acctKey].tokens, 12000);
+ assert.equal(daily1.dailyByDate.get('2026-12-29')[acctKey].tokens, 30000);
+ assert.equal(daily1.dailyByDate.get('2026-12-21')[acctKey].tokens, 8000, 'duplicate .jsonl/.jsonl.zst across sessions & archived_sessions must count once');
+ assert.equal(zstdCalls, 3, '2 valid unique .zst + 1 corrupt .zst attempted');
+ assert.equal(lastMaxOutputLength, 160 * 1024 * 1024, 'zstdDecompressSync must receive maxOutputLength safety cap');
+
+ // Verify v4 upgrade preserved legacy knownAccounts & stored byteOffset=0 for .zst (including negative-cached corrupt .zst)
+ const diskCache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+ assert.equal(diskCache.version, 4);
+ assert.equal(diskCache.knownAccounts[legacyKey]?.hint, 'le***cy@example.com');
+ assert.equal(Object.hasOwn(diskCache.files, '/stale/v3-file.jsonl'), false);
+ assert.equal(diskCache.files[sessZst].byteOffset, 0);
+ assert.equal(Object.hasOwn(diskCache.files, corruptZst), true);
+
+ // Verify Pro Lite 7d-only window from archived .jsonl.zst appears in scanCodexQuotaWindows
+ const winRes = qw.scanCodexQuotaWindows({
+  homeDir: home, codexHome, stateDir, env, nowMs, timeZone: 'Asia/Shanghai', zstdDecompressSync: spyZstd
+ });
+ const w7d = winRes.windows.find((w) => w.accountKey === acctKey && w.kind === '7d');
+ assert.ok(w7d, '7d window inside archived .jsonl.zst must be discovered');
+ assert.equal(w7d.plan, 'Pro Lite');
+ assert.equal(w7d.pts.at(-1)[1], 410);
+ assert.equal(w7d.tokens, 30000);
+
+ // Unchanged .jsonl.zst files (INCLUDING corrupt .zst left on disk!) must be skipped in O(1)
+ zstdCalls = 0;
+ qw.resetMemoryCaches(stateDir);
+ qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 1000, timeZone: 'Asia/Shanghai', zstdDecompressSync: spyZstd
+ });
+ assert.equal(zstdCalls, 0, 'unchanged valid + corrupt .jsonl.zst files must skip decompression in O(1)');
+
+ // Repairing the previously corrupt .zst (new mtime/size) must automatically re-scan and recover its tokens
+ fs.writeFileSync(corruptZst, zlib.zstdCompressSync(Buffer.from(
+  mkLines('2026-12-19T02:00:00Z', 'gpt-6.2-sol', 5000, 1000)
+ )));
+ fs.utimesSync(corruptZst, nowSec + 2, nowSec + 2);
+ const dailyRepaired = qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 2000, timeZone: 'Asia/Shanghai', zstdDecompressSync: spyZstd
+ });
+ assert.equal(zstdCalls, 1, 'repaired .zst must re-scan once');
+ assert.equal(dailyRepaired.dailyByDate.get('2026-12-19')[acctKey].tokens, 6000);
+ zstdCalls = 0;
+
+ // Oversized .jsonl.zst guards: compressed size cap skips BEFORE decompression, and maxOutputLength rejects zip-bombs cleanly
+ const capState = path.join(home, 'state-zst-caps');
+ t.after(() => qw.resetMemoryCaches(capState));
+ const bigPayload = mkLines('2026-12-17T02:00:00Z', 'gpt-6.2-sol', 9000, 1000) + (' '.repeat(2000) + '\n').repeat(4);
+ const bigZst = path.join(archDir, 'rollout-2026-12-17T10-00-00-oversized.jsonl.zst');
+ const bigZstBytes = zlib.zstdCompressSync(Buffer.from(bigPayload));
+ fs.writeFileSync(bigZst, bigZstBytes);
+ let capZstdCalls = 0;
+ const capSpyZstd = (buf, opts) => { capZstdCalls += 1; return zlib.zstdDecompressSync(buf, opts); };
+
+ // 1) maxZstDecompressedBytes blocks decompressed bomb via native maxOutputLength while valid smaller files still scan
+ const dailyDecCap = qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir: capState, env, nowMs: nowMs + 3000, timeZone: 'Asia/Shanghai',
+  zstdDecompressSync: capSpyZstd, maxZstDecompressedBytes: 2048
+ });
+ assert.equal(dailyDecCap.dailyByDate.get('2026-12-17'), undefined, 'decompressed-oversized .zst must be skipped safely');
+ assert.equal(dailyDecCap.dailyByDate.get('2026-12-20')[acctKey].tokens, 25000, 'smaller valid .zst still scans');
+ // Repeat tick skips oversized .zst in O(1) without re-attempting decompression
+ capZstdCalls = 0;
+ qw.resetMemoryCaches(capState);
+ qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir: capState, env, nowMs: nowMs + 3500, timeZone: 'Asia/Shanghai',
+  zstdDecompressSync: capSpyZstd, maxZstDecompressedBytes: 2048
+ });
+ assert.equal(capZstdCalls, 0, 'oversized .zst must be negative-cached in O(1) until changed');
+
+ // 2) maxZstCompressedBytes rejects oversized compressed files BEFORE calling zstdDecompressSync
+ const compCapState = path.join(home, 'state-zst-comp-cap');
+ t.after(() => qw.resetMemoryCaches(compCapState));
+ capZstdCalls = 0;
+ const dailyCompCap = qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir: compCapState, env, nowMs: nowMs + 3600, timeZone: 'Asia/Shanghai',
+  zstdDecompressSync: capSpyZstd, maxZstCompressedBytes: 16
+ });
+ assert.equal(capZstdCalls, 0, 'compressed size cap must reject .zst BEFORE reading/decompressing');
+ assert.equal(dailyCompCap.dailyByDate.get('2026-12-28')[acctKey].tokens, 10000, 'uncompressed .jsonl still scans under compressed cap');
+ fs.unlinkSync(bigZst);
+
+ // Modified .jsonl.zst re-reads cleanly from offset 0 without duplicating prior count
+ fs.writeFileSync(sessZst, zlib.zstdCompressSync(Buffer.from(
+  mkLines('2026-12-20T02:00:00Z', 'gpt-6.2-sol', 20000, 5000) +
+  JSON.stringify({
+   type: 'event_msg',
+   timestamp: '2026-12-20T02:05:00Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 24000, cached_input_tokens: 0, output_tokens: 6000, total_tokens: 30000 },
+     last_token_usage: { input_tokens: 4000, cached_input_tokens: 0, output_tokens: 1000, total_tokens: 5000 }
+    }
+   }
+  }) + '\n'
+ )));
+ fs.utimesSync(sessZst, nowSec + 5, nowSec + 5);
+ const dailyUpdatedZst = qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 5000, timeZone: 'Asia/Shanghai', zstdDecompressSync: spyZstd
+ });
+ assert.equal(zstdCalls, 1);
+ assert.equal(dailyUpdatedZst.dailyByDate.get('2026-12-20')[acctKey].tokens, 30000);
+
+ // File moved/compressed from sessions/*.jsonl -> archived_sessions/*.jsonl.zst: zero double-counting & old cache key pruned
+ const movedZst = path.join(archDir, 'rollout-2026-12-28T10-00-00-0001.jsonl.zst');
+ fs.writeFileSync(movedZst, zlib.zstdCompressSync(fs.readFileSync(activeFile)));
+ fs.unlinkSync(activeFile);
+ const dailyMoved = qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 10_000, timeZone: 'Asia/Shanghai', zstdDecompressSync: spyZstd
+ });
+ assert.equal(dailyMoved.dailyByDate.get('2026-12-28')[acctKey].tokens, 10000);
+ const diskCacheAfterMove = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+ assert.equal(Object.hasOwn(diskCacheAfterMove.files, activeFile), false);
+ assert.equal(Object.hasOwn(diskCacheAfterMove.files, movedZst), true);
+
+ // Graceful fallback when zstdDecompressSync is unavailable (older Node): no crash, uncompressed .jsonl still wins even if .zst is newer
+ const noZstState = path.join(home, 'state-no-zst');
+ t.after(() => qw.resetMemoryCaches(noZstState));
+ fs.utimesSync(dupSessZst, nowSec + 50, nowSec + 50);
+ const dailyNoZst = qw.collectCodexAccountDaily({
+  homeDir: home, codexHome, stateDir: noZstState, env, nowMs: nowMs + 60_000, timeZone: 'Asia/Shanghai', zstdDecompressSync: null
+ });
+ assert.equal(dailyNoZst.dailyByDate.get('2026-12-18')[acctKey].tokens, 12000);
+ assert.equal(dailyNoZst.dailyByDate.get('2026-12-21')[acctKey].tokens, 8000, 'uncompressed .jsonl must still be read when zstd is unavailable');
+ assert.equal(dailyNoZst.dailyByDate.get('2026-12-20'), undefined);
+});
+
+test('Codex parser handles continuation tc#1, token_usage_record + paired token_count, compaction zeros, parent jumps, duplicates, concurrent dips, and true resets', (t) => {
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-codex-parity-')));
+ const stateDir = path.join(home, 'state');
+ const codexHome = path.join(home, '.codex');
+ const sessDir = path.join(codexHome, 'sessions', '2026', '12');
+ fs.mkdirSync(sessDir, { recursive: true });
+ t.after(() => {
+  qw.resetMemoryCaches(stateDir);
+  fs.rmSync(home, { recursive: true, force: true });
+ });
+
+ const uuid = '12345678-aaaa-4bbb-8ccc-1234567890ab';
+ const acctKey = qw.codexAccountKey(uuid);
+ const nowSec = Math.floor(Date.UTC(2026, 11, 30, 10, 0, 0) / 1000);
+ const nowMs = nowSec * 1000;
+ const reset5h = nowSec + 3 * 3600;
+ const rl5h = (pct) => ({
+  limit_id: 'codex',
+  limit_name: null,
+  primary: { used_percent: pct, window_minutes: 300, resets_at: reset5h },
+  secondary: null,
+  plan_type: 'pro'
+ });
+
+ // Case 1: Continuation/split rollout where tc#1 carries 193M inherited total_token_usage + 121,598 last_token_usage,
+ // followed by a compaction summary (input=0, output=0, total=10541), a parent rollup jump (diff=1,210,474 > last=199,138),
+ // a duplicate identical token_count, an interleaved concurrent-writer dip (tot drops slightly without resetting to 0),
+ // an interleaved partial advance (diff=5,641 < last=169,067), and a true session counter reset back to 0 (tot=last=12,000).
+ const fCont = path.join(sessDir, 'rollout-2026-12-27T10-00-00-cont.jsonl');
+ fs.writeFileSync(fCont, [
+  JSON.stringify({ type: 'session_meta', timestamp: '2026-12-27T02:00:00Z', payload: { creator_account_id: uuid } }),
+  JSON.stringify({ type: 'turn_context', timestamp: '2026-12-27T02:00:01Z', payload: { model: 'gpt-6.2-sol' } }),
+  // tc#1: inherited cumulative 193,564,165, actual turn = 121,598
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-27T02:01:00Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 192946090, cached_input_tokens: 190249472, output_tokens: 618075, total_tokens: 193564165 },
+     last_token_usage: { input_tokens: 121452, cached_input_tokens: 12800, output_tokens: 146, total_tokens: 121598 }
+    }
+   }
+  }),
+  // Exact duplicate snapshot -> 0
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-27T02:01:01Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 192946090, cached_input_tokens: 190249472, output_tokens: 618075, total_tokens: 193564165 },
+     last_token_usage: { input_tokens: 121452, cached_input_tokens: 12800, output_tokens: 146, total_tokens: 121598 }
+    }
+   }
+  }),
+  // Compaction summary: last has input=0, output=0, total=10541 even though tot jumped by +1,879,440 -> 0
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-27T02:02:00Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 194825000, cached_input_tokens: 191000000, output_tokens: 618605, total_tokens: 195443605 },
+     last_token_usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, total_tokens: 10541 }
+    }
+   }
+  }),
+  // Parent rollup jump: diff=1,210,474 > last=199,138 -> counts last (199,138)
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-27T02:03:00Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 196034967, cached_input_tokens: 191100000, output_tokens: 619112, total_tokens: 196654079 },
+     last_token_usage: { input_tokens: 198631, cached_input_tokens: 3968, output_tokens: 507, total_tokens: 199138 }
+    }
+   }
+  }),
+  // Interleaved concurrent-writer dip: tot drops by 89,275 (not reset to 0!) -> 0
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-27T02:04:00Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 195945700, cached_input_tokens: 191050000, output_tokens: 619104, total_tokens: 196564804 },
+     last_token_usage: { input_tokens: 165000, cached_input_tokens: 100000, output_tokens: 1165, total_tokens: 166165 }
+    }
+   }
+  }),
+  // Interleaved partial advance above high-water mark: diff=5,641 < last=169,067 -> counts diff (5,641)
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-27T02:05:00Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 196040500, cached_input_tokens: 191102000, output_tokens: 619220, total_tokens: 196659720 },
+     last_token_usage: { input_tokens: 168900, cached_input_tokens: 100000, output_tokens: 167, total_tokens: 169067 }
+    }
+   }
+  }),
+  // True counter reset back to 0: tot=12,000 == last=12,000 -> counts 12,000
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-27T02:06:00Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 11000, cached_input_tokens: 5000, output_tokens: 1000, total_tokens: 12000 },
+     last_token_usage: { input_tokens: 11000, cached_input_tokens: 5000, output_tokens: 1000, total_tokens: 12000 }
+    }
+   }
+  })
+ ].join('\n') + '\n');
+
+ // Case 2: Mixed file with leading unpaired token_count + token_usage_record (incl. duplicate response_id + extra compaction TUR)
+ // + incremental resume split RIGHT between token_usage_record and its paired event_msg/token_count!
+ const fTur = path.join(sessDir, 'rollout-2026-12-30T10-00-00-tur.jsonl');
+ fs.writeFileSync(fTur, [
+  JSON.stringify({ type: 'session_meta', timestamp: '2026-12-30T02:00:00Z', payload: { creator_account_id: uuid } }),
+  JSON.stringify({ type: 'turn_context', timestamp: '2026-12-30T02:00:01Z', payload: { model: 'gpt-6.2-sol' } }),
+  // Leading unpaired TC (no TUR): inherited tot=1,282,018, last=62,620 -> counts 62,620
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-30T02:01:00Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 1280000, cached_input_tokens: 1000000, output_tokens: 2018, total_tokens: 1282018 },
+     last_token_usage: { input_tokens: 62000, cached_input_tokens: 50000, output_tokens: 620, total_tokens: 62620 }
+    },
+    rate_limits: rl5h(10)
+   }
+  }),
+  // Extra compaction TUR without its own TC increment -> counts 15,000
+  JSON.stringify({
+   type: 'token_usage_record', timestamp: '2026-12-30T02:02:00Z',
+   payload: {
+    response_id: 'resp_compact_1',
+    usage: { input_tokens: 14500, cached_input_tokens: 10000, cache_write_input_tokens: 0, output_tokens: 500, total_tokens: 15000 }
+   }
+  }),
+  // Duplicate response_id must be ignored -> 0
+  JSON.stringify({
+   type: 'token_usage_record', timestamp: '2026-12-30T02:02:01Z',
+   payload: {
+    response_id: 'resp_compact_1',
+    usage: { input_tokens: 14500, cached_input_tokens: 10000, cache_write_input_tokens: 0, output_tokens: 500, total_tokens: 15000 }
+   }
+  }),
+  // Main turn TUR (its paired TC will arrive on the NEXT incremental scan!) -> counts 64,164
+  JSON.stringify({
+   type: 'token_usage_record', timestamp: '2026-12-30T02:03:00Z',
+   payload: {
+    response_id: 'resp_turn_2',
+    usage: { input_tokens: 64000, cached_input_tokens: 60000, cache_write_input_tokens: 0, output_tokens: 164, total_tokens: 64164 }
+   }
+  })
+ ].join('\n') + '\n');
+
+ const env = makeIsolatedEnv(home);
+ const d1 = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs, timeZone: 'Asia/Shanghai' });
+ // 121,598 + 199,138 + 5,641 + 12,000 = 338,377
+ assert.equal(d1.dailyByDate.get('2026-12-27')[acctKey].tokens, 338377);
+ // 62,620 + 15,000 + 64,164 = 141,784
+ assert.equal(d1.dailyByDate.get('2026-12-30')[acctKey].tokens, 141784);
+
+ // Now append the paired TC for resp_turn_2 (carrying rate_limits) + a duplicate resp_turn_2 across incremental resume!
+ qw.resetMemoryCaches(stateDir);
+ fs.appendFileSync(fTur, [
+  JSON.stringify({
+   type: 'event_msg', timestamp: '2026-12-30T02:03:00.050Z',
+   payload: {
+    type: 'token_count',
+    info: {
+     total_token_usage: { input_tokens: 1344000, cached_input_tokens: 1060000, output_tokens: 2182, total_tokens: 1346182 },
+     last_token_usage: { input_tokens: 64000, cached_input_tokens: 60000, output_tokens: 164, total_tokens: 64164 }
+    },
+    rate_limits: rl5h(22)
+   }
+  }),
+  JSON.stringify({
+   type: 'token_usage_record', timestamp: '2026-12-30T02:03:01Z',
+   payload: {
+    response_id: 'resp_turn_2',
+    usage: { input_tokens: 64000, cached_input_tokens: 60000, cache_write_input_tokens: 0, output_tokens: 164, total_tokens: 64164 }
+   }
+  })
+ ].join('\n') + '\n');
+ fs.utimesSync(fTur, nowSec + 10, nowSec + 10);
+
+ const d2 = qw.collectCodexAccountDaily({ homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 10_000, timeZone: 'Asia/Shanghai' });
+ assert.equal(d2.dailyByDate.get('2026-12-30')[acctKey].tokens, 141784, 'paired TC + duplicate TUR across incremental resume must not double-count');
+
+ const w2 = qw.scanCodexQuotaWindows({ homeDir: home, codexHome, stateDir, env, nowMs: nowMs + 10_000, timeZone: 'Asia/Shanghai' });
+ const win5h = w2.windows.find((w) => w.accountKey === acctKey && w.kind === '5h');
+ assert.ok(win5h);
+ assert.equal(win5h.tokens, 141784, 'quota window must credit leading TC + pending compaction TUR + paired turn TUR');
+ assert.equal(win5h.pts.at(-1)[1], 220);
 });
