@@ -2373,6 +2373,39 @@ function renderDay() {
   $('day-breakdown').innerHTML = section(row.perClient, 'Clients') + section(row.perModel, 'Models') || t('No client or model detail was recorded for this day.');
 }
 
+function scaleIntegerAllocations(labelsList, rawValuesMap, capInt) {
+  const targetInt = Math.max(0, Math.round(capInt || 0));
+  const out = Object.create(null);
+  if (targetInt <= 0 || labelsList.length === 0) {
+    for (const label of labelsList) out[label] = 0;
+    return out;
+  }
+  let total = 0;
+  for (const label of labelsList) total += Math.max(0, rawValuesMap[label] || 0);
+  if (total <= 0) {
+    for (const label of labelsList) out[label] = 0;
+    return out;
+  }
+  const scale = targetInt / total;
+  const items = labelsList.map((label, idx) => {
+    const exactVal = Math.max(0, rawValuesMap[label] || 0) * scale;
+    const floored = Math.floor(exactVal);
+    return { label, idx, floored, frac: exactVal - floored };
+  });
+  let assigned = 0;
+  for (const it of items) assigned += it.floored;
+  let remainder = targetInt - assigned;
+  if (remainder > 0) {
+    items.sort((a, b) => (b.frac - a.frac) || (b.floored - a.floored) || (a.idx - b.idx));
+    for (let i = 0; i < items.length && remainder > 0; i++) {
+      items[i].floored += 1;
+      remainder -= 1;
+    }
+  }
+  for (const it of items) out[it.label] = it.floored;
+  return out;
+}
+
 function chartData() {
   const key = `${dataVersion}|${state.user}|${state.device}|${state.period}|${state.metric}|${state.average}|${state.newest}|${state.provider}|${state.chartGroup}|${state.overviewChartGroup}|${today()}`;
   if (key === chartDataCacheKey && chartDataCacheVal) return chartDataCacheVal;
@@ -2432,25 +2465,98 @@ function chartData() {
       tokensBySeries[label] = tVal;
       costBySeries[label] = cVal;
       values[label] = metricKey === 'cost' ? cVal : tVal;
-      if (activeAccountLabels && (tVal > 0 || cVal > 0)) activeAccountLabels.add(label);
+    };
+    const capSeriesSubset = (subsetLabels, capTokRaw, capCostRaw) => {
+      if (!subsetLabels.length) return;
+      const capTok = Math.max(0, Math.round(capTokRaw || 0));
+      const capCost = Math.max(0, capCostRaw || 0);
+      const realLabels = subsetLabels.filter((l) => l !== 'unattributed');
+      const hasUnattr = subsetLabels.length !== realLabels.length;
+
+      let realTok = 0;
+      let realCost = 0;
+      for (const l of realLabels) {
+        realTok += Math.max(0, tokensBySeries[l] || 0);
+        realCost += Math.max(0, costBySeries[l] || 0);
+      }
+      const unattrTok = hasUnattr ? Math.max(0, tokensBySeries.unattributed || 0) : 0;
+      const unattrCost = hasUnattr ? Math.max(0, costBySeries.unattributed || 0) : 0;
+
+      if (realTok + unattrTok > capTok) {
+        if (realTok <= capTok) {
+          if (hasUnattr) tokensBySeries.unattributed = Math.max(0, capTok - Math.round(realTok));
+        } else {
+          if (hasUnattr) tokensBySeries.unattributed = 0;
+          const scaled = scaleIntegerAllocations(realLabels, tokensBySeries, capTok);
+          for (const l of realLabels) tokensBySeries[l] = scaled[l];
+        }
+      }
+      if (realCost + unattrCost > capCost) {
+        if (realCost <= capCost) {
+          if (hasUnattr) costBySeries.unattributed = Math.max(0, capCost - realCost);
+        } else {
+          if (hasUnattr) costBySeries.unattributed = 0;
+          if (capCost <= 0 || realCost <= 0) {
+            for (const l of realLabels) costBySeries[l] = 0;
+          } else {
+            const costScale = capCost / realCost;
+            for (const l of realLabels) costBySeries[l] = Math.max(0, costBySeries[l] || 0) * costScale;
+          }
+        }
+      }
+      for (const l of subsetLabels) {
+        values[l] = metricKey === 'cost' ? costBySeries[l] : tokensBySeries[l];
+      }
     };
     const reconcileAccountGap = () => {
       if (state.provider !== 'all' && state.provider !== 'antigravity' && state.provider !== 'codex') return;
       const target = state.provider === 'all' ? row : row?.perClient?.[state.provider];
-      if (!target) return;
-      let sumTok = 0, sumCost = 0;
-      for (const label of Object.keys(tokensBySeries)) {
-        sumTok += tokensBySeries[label] || 0;
-        sumCost += costBySeries[label] || 0;
-      }
-      const remTok = Math.max(0, Math.round((target.tokens || 0) - sumTok));
-      const remCost = Math.max(0, (target.cost || 0) - sumCost);
-      if (remTok > 0 || remCost >= 0.005) {
-        addSeriesPair(
-          'unattributed',
-          (tokensBySeries.unattributed || 0) + remTok,
-          (costBySeries.unattributed || 0) + (remCost >= 1e-6 ? remCost : 0)
+      const capTok = Math.max(0, Math.round(target?.tokens || 0));
+      const capCost = Math.max(0, target?.cost || 0);
+      const allLabels = Object.keys(tokensBySeries);
+
+      if (state.provider === 'all') {
+        const perClient = row?.perClient;
+        const hasPerClientData = Boolean(
+          perClient && Object.values(perClient).some((e) => (e?.tokens || 0) > 0 || (e?.cost || 0) > 0)
         );
+        if (hasPerClientData) {
+          for (const prov of ['antigravity', 'codex']) {
+            const provLabels = allLabels.filter((l) => accountMatchesProvider(l, prov));
+            if (provLabels.length > 0) {
+              const provTarget = perClient[prov];
+              capSeriesSubset(provLabels, provTarget?.tokens || 0, provTarget?.cost || 0);
+            }
+          }
+        }
+        capSeriesSubset(allLabels, capTok, capCost);
+      } else {
+        capSeriesSubset(allLabels, capTok, capCost);
+      }
+
+      if (capTok > 0 || capCost > 0) {
+        let sumTok = 0, sumCost = 0;
+        for (const label of Object.keys(tokensBySeries)) {
+          sumTok += tokensBySeries[label] || 0;
+          sumCost += costBySeries[label] || 0;
+        }
+        const remTok = Math.max(0, Math.round(capTok - sumTok));
+        const remCost = Math.max(0, capCost - sumCost);
+        if (remTok > 0 || remCost >= 0.005) {
+          addSeriesPair(
+            'unattributed',
+            (tokensBySeries.unattributed || 0) + remTok,
+            (costBySeries.unattributed || 0) + (remCost >= 1e-6 ? remCost : 0)
+          );
+        }
+      }
+
+      if (activeAccountLabels) {
+        for (const label of Object.keys(tokensBySeries)) {
+          if ((tokensBySeries[label] || 0) > 0 || (costBySeries[label] || 0) > 0) {
+            activeAccountLabels.add(label);
+          }
+        }
       }
     };
     if (overviewAccountMode) {
@@ -5143,11 +5249,22 @@ function getAvailable7dAccounts(userId = state.user) {
   return accounts;
 }
 
+function clearIncompatibleChartQuotaOverlay(provider = state.provider) {
+  if (!state.chartQuotaOverlay || state.chartQuotaOverlay === 'auto' || state.chartQuotaOverlay === 'off') {
+    return false;
+  }
+  if (provider !== 'codex' && provider !== 'antigravity') return false;
+  if (accountProvider(state.chartQuotaOverlay) === provider) return false;
+  state.chartQuotaOverlay = '';
+  return true;
+}
+
 function ensureValidChartQuotaOverlay() {
   if (!state.chartQuotaOverlay || state.chartQuotaOverlay === 'auto' || state.chartQuotaOverlay === 'off') {
     if (state.chartQuotaOverlay === 'auto') state.chartQuotaOverlay = '';
     return false;
   }
+  if (clearIncompatibleChartQuotaOverlay()) return true;
   if (getAll7dQuotaSeries().length === 0) return false;
   const avail7d = getAvailable7dAccounts(state.user);
   if (!avail7d.some((a) => a.id === state.chartQuotaOverlay)) {
@@ -5202,9 +5319,11 @@ function syncUsageQuotaOverlayControl(activeSeries = state.usageActiveBandSeries
   const wrap = $('chart-quota-wrap');
   const select = $('chart-quota-overlay');
   if (!wrap || !select) return;
-  const avail = getAvailable7dAccounts(state.user);
+  const isProviderScoped = state.provider === 'codex' || state.provider === 'antigravity';
+  const allAvail = getAvailable7dAccounts(state.user);
+  const avail = isProviderScoped ? allAvail.filter((a) => a.provider === state.provider) : allAvail;
   if (avail.length === 0) {
-    if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'off') {
+    if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'off' && !isProviderScoped) {
       state.chartQuotaOverlay = '';
     }
     wrap.hidden = true;
@@ -5218,7 +5337,7 @@ function syncUsageQuotaOverlayControl(activeSeries = state.usageActiveBandSeries
     const label = formatAccountTitleWithPlan(cleanAlias, acct.provider, planTag);
     return { id: acct.id, label, shortLabel };
   });
-  const selectKey = `${state.lang}|${state.user}|${state.period}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
+  const selectKey = `${state.lang}|${state.user}|${state.period}|${state.provider}|${items.map((it) => `${it.id}:${it.label}`).join('\0')}`;
   if (selectKey !== lastQuotaOverlaySelectKey) {
     lastQuotaOverlaySelectKey = selectKey;
     const opts = items.map((it) => `<option value="${esc(it.id)}" data-trigger-label="${esc(it.shortLabel)}">${esc(it.label)}</option>`);
@@ -5232,7 +5351,7 @@ function syncUsageQuotaOverlayControl(activeSeries = state.usageActiveBandSeries
     displayVal = state.chartQuotaOverlay;
   } else if (activeSeries?.a && avail.some((a) => a.id === activeSeries.a)) {
     displayVal = activeSeries.a;
-  } else if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto') {
+  } else if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto' && !isProviderScoped) {
     state.chartQuotaOverlay = '';
   }
   select.value = displayVal;
@@ -5299,8 +5418,10 @@ function resolveUsageQuotaSeries(visibleOrder = []) {
   const all7d = getAll7dQuotaSeries().filter((s) => availSet.has(s.a));
   if (!all7d.length) return null;
   const userAllowed = state.user !== 'all' ? getUserQuotaAccountIds(state.user) : null;
+  const isProviderScoped = state.provider === 'codex' || state.provider === 'antigravity';
   if (state.chartQuotaOverlay && state.chartQuotaOverlay !== 'auto') {
-    if (!userAllowed || userAllowed.has(state.chartQuotaOverlay)) {
+    const providerCompatible = !isProviderScoped || accountProvider(state.chartQuotaOverlay) === state.provider;
+    if (providerCompatible && (!userAllowed || userAllowed.has(state.chartQuotaOverlay))) {
       const explicit = pick7dSeriesForAccount(state.chartQuotaOverlay, all7d);
       if (explicit) return explicit;
     }
@@ -7495,11 +7616,13 @@ $('chart-group').addEventListener('change', (event) => {
 });
 $('chart-provider').addEventListener('change', (event) => {
   state.provider = event.target.value;
+  clearIncompatibleChartQuotaOverlay();
   state.usageSelectedCycleKey = '';
   restoreHiddenSeriesForContext();
   savePrefs();
   syncUrl();
   renderChart();
+  renderProfileQuotaRow();
 });
 $('chart-quota-overlay').addEventListener('change', (event) => {
   state.chartQuotaOverlay = event.target.value;
