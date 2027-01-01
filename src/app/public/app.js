@@ -6305,9 +6305,13 @@ function pickLiveQuotaAccountByProvider(provider, userFilterSet = null, nowSec =
     if (badges.length === 0) continue;
     const acctSeries = qw.series.filter((s) => s && s.a === acctId && Array.isArray(s.w));
     let memberTok = 0;
+    let hasObserver = false;
     let totalTok = 0;
     let latestLiveObs = 0;
     for (const s of acctSeries) {
+      if (userFilterSet && userFilterSet.size > 0 && Array.isArray(s.ou) && s.ou.some((uid) => userFilterSet.has(uid))) {
+        hasObserver = true;
+      }
       for (const w of s.w) {
         totalTok += w?.t || 0;
         if (Number.isFinite(w?.s) && Number.isFinite(w?.r) && w.s <= nowSec && nowSec < w.r) {
@@ -6322,7 +6326,8 @@ function pickLiveQuotaAccountByProvider(provider, userFilterSet = null, nowSec =
       }
     }
     const has7d = badges.some((b) => b.kind === '7d') ? 1 : 0;
-    const score = [memberTok > 0 ? 1 : 0, has7d, latestLiveObs, totalTok, -idx];
+    const matchRank = memberTok > 0 ? 2 : hasObserver ? 1 : 0;
+    const score = [matchRank, has7d, latestLiveObs, totalTok, -idx];
     if (!bestScore || score.some((v, i) => v !== bestScore[i] && v > bestScore[i] && score.slice(0, i).every((x, j) => x === bestScore[j]))) {
       bestScore = score;
       bestId = acctId;
@@ -6709,10 +6714,13 @@ function getQuotaSeriesForUser(userId = state.user) {
   if (!qw || !Array.isArray(qw.series) || qw.series.length === 0) return [];
   const valid = qw.series.filter((s) => s && Array.isArray(s.w) && s.w.length > 0);
   if (userId === 'all') return valid;
-  return valid.filter((s) => s.w.some((win) => {
-    const entry = win?.m && Object.hasOwn(win.m, userId) ? win.m[userId] : null;
-    return Array.isArray(entry) && ((entry[0] || 0) > 0 || (entry[1] || 0) > 0);
-  }));
+  return valid.filter((s) => (
+    (Array.isArray(s.ou) && s.ou.includes(userId))
+    || s.w.some((win) => {
+      const entry = win?.m && Object.hasOwn(win.m, userId) ? win.m[userId] : null;
+      return Array.isArray(entry) && ((entry[0] || 0) > 0 || (entry[1] || 0) > 0);
+    })
+  ));
 }
 
 function getSortedSeriesWindows(series) {

@@ -1662,11 +1662,13 @@ test('quotaWindows validation bounds, retention/thinning caps, DELETE cleanup, 6
   const curveAfter = afterDel.quotaWindows.series.find((s) => s.pl === 'curve_pool');
   const emptyAfter = afterDel.quotaWindows.series.find((s) => s.pl === 'empty_pts_pool');
   assert.deepEqual(sharedAfter.w[0].m, { 'user-b': [300, 0.3] });
+  assert.deepEqual(sharedAfter.ou, ['user-b']);
   assert.equal(sharedAfter.w[0].t, 300);
   assert.ok(curveAfter, 'row with pts must remain intact even after last device deleted');
   assert.equal(curveAfter.w[0].u, 400);
   assert.equal(curveAfter.w[0].t, 0);
   assert.deepEqual(curveAfter.w[0].m, {});
+  assert.equal(curveAfter.ou, undefined);
   assert.equal(emptyAfter, undefined, 'row with empty devices AND empty pts must be deleted');
   assert.equal(delFix.app.archive.db.prepare("SELECT COUNT(*) AS n FROM quota_windows WHERE pool='empty_pts_pool'").get().n, 0);
 
@@ -1690,6 +1692,44 @@ test('quotaWindows validation bounds, retention/thinning caps, DELETE cleanup, 6
   })).status, 200);
   const remainingPools = delFix.app.archive.db.prepare('SELECT pool FROM quota_windows ORDER BY pool').all().map((r) => r.pool);
   assert.deepEqual(remainingPools, ['fresh_pool']);
+
+  // Zero-token observed quota window exposes observer user in series.ou while keeping w[0].m strictly empty
+  const zeroObsAcct = 'agy_c37906a09ec8';
+  assert.equal((await delFix.request('/api/ingest', users[0], {
+    ...payload('dev-zero-obs', 100),
+    quotaWindows: {
+      version: 1,
+      accounts: { [zeroObsAcct]: { provider: 'antigravity', hint: 'yx***60@gmail.com', plan: 'Google AI Ultra 20x' } },
+      windows: [validWin({
+        accountKey: zeroObsAcct,
+        pool: 'gemini',
+        poolLabel: 'Gemini',
+        kind: '7d',
+        windowMin: 10080,
+        startSec: futureSec - 86400,
+        resetSec: futureSec + 5 * 86400,
+        observedAtSec: futureSec - 60,
+        plan: 'Google AI Ultra 20x',
+        source: 'rpc',
+        pts: [[60, 720]],
+        tokens: 0,
+        cost: 0,
+        messages: 0
+      })]
+    }
+  })).status, 200);
+  const afterZeroObs = await (await delFix.request('/api/public/stats')).json();
+  const zeroObsSeries = afterZeroObs.quotaWindows.series.find((s) => s.a === zeroObsAcct && s.k === '7d');
+  assert.ok(zeroObsSeries);
+  assert.deepEqual(zeroObsSeries.ou, ['user-a']);
+  assert.deepEqual(zeroObsSeries.w[0].m, {});
+  assert.equal(zeroObsSeries.w[0].t, 0);
+  assert.equal(zeroObsSeries.w[0].c, 0);
+  assert.equal((await delFix.request('/api/devices/dev-zero-obs', users[0], null, 'DELETE')).status, 200);
+  const afterZeroDel = await (await delFix.request('/api/public/stats')).json();
+  const zeroObsAfterDel = afterZeroDel.quotaWindows.series.find((s) => s.a === zeroObsAcct && s.k === '7d');
+  assert.ok(zeroObsAfterDel);
+  assert.equal(zeroObsAfterDel.ou, undefined);
 
   // Schema v1 and v2 projection parity for quotaWindows
   const parityNow = Date.parse('2026-12-11T15:00:00Z');

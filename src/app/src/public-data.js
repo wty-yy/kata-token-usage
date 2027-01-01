@@ -976,6 +976,7 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
     let latestPlan = '';
     let latestPlanObs = 0;
     let latestWm = bucket.windowKind === '5h' ? 300 : 10080;
+    const observerUsers = new Set();
 
     const windows = retained.map((row) => {
       const lb = cleanLabel(row.poolLabel, 48);
@@ -1019,6 +1020,7 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
           const uid = typeof dev?.u === 'string' ? dev.u : '';
           if (!uid) continue;
           if (validUsers && !validUsers.has(uid)) continue;
+          observerUsers.add(uid);
           let acc = byUser[uid];
           if (!acc) {
             acc = { tokens: 0, cost: 0 };
@@ -1056,6 +1058,8 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       };
     });
 
+    const observerUserIds = [...observerUsers].sort();
+
     series.push({
       pr: bucket.provider,
       a: bucket.accountKey,
@@ -1064,6 +1068,7 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       k: bucket.windowKind,
       wm: latestWm,
       plan: latestPlan,
+      ...(observerUserIds.length > 0 ? { ou: observerUserIds } : {}),
       w: windows
     });
 
