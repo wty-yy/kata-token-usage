@@ -39,9 +39,9 @@ function pbGenMetadata({ stepIndex, responseId, modelId, rootCascadeId, input, o
  const modelParts = [
   pbBytes(4, usage),
   pbBytes(19, modelId),
-  kv('trajectory_source', source),
   kv('last_step_index', String(stepIndex))
  ];
+ if (source) modelParts.push(kv('trajectory_source', source));
  if (rootCascadeId) modelParts.push(kv('root_cascade_id', rootCascadeId));
  return Buffer.concat([
   pbBytes(1, Buffer.concat(modelParts)),
@@ -1543,4 +1543,93 @@ test('startAuthWatcher detects live Desktop Hub account switches on ticks with s
  await new Promise((r) => setTimeout(r, 60));
  disWatcher.stop();
  assert.equal(disabledCalls, 0);
+});
+
+test('scans Antigravity 2.x Desktop/Remote-SSH .db conversations with defaultIsCli=false, deduplicates tokscale cache, and respects explicit CLI source', (t) => {
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'agy-desktop-db-')));
+ const stateDir = path.join(home, 'agent-state');
+ t.after(() => {
+  agy.resetMemoryCaches(stateDir);
+  fs.rmSync(home, { recursive: true, force: true });
+ });
+
+ const email = 'family.member@example.com';
+ const acctKey = agy.accountKeyForEmail(email);
+ const desktopConvDir = path.join(home, '.gemini', 'antigravity', 'conversations');
+ const ideVariantConvDir = path.join(home, '.gemini', 'antigravity-ide', 'conversations');
+ const cacheDir = path.join(home, '.config', 'tokscale', 'antigravity-cache', 'sessions');
+ fs.mkdirSync(desktopConvDir, { recursive: true });
+ fs.mkdirSync(ideVariantConvDir, { recursive: true });
+ fs.mkdirSync(cacheDir, { recursive: true });
+
+ const discovered = agy.discoverAgySources({ homeDir: home, env: {}, platform: 'linux' });
+ assert.deepEqual(
+  discovered.ideConvDirs.slice().sort(),
+  [fs.realpathSync(desktopConvDir), fs.realpathSync(ideVariantConvDir)].sort()
+ );
+
+ const tTrackMs = Date.UTC(2026, 11, 30, 8, 0, 0); // 2026-12-30 16:00 CST
+ agy.recordObservedIdeAccount({ email, stateDir, env: {}, source: 'rpc', nowMs: tTrackMs, persist: true });
+
+ const tPreSec = Math.floor(Date.UTC(2026, 11, 29, 4, 0, 0) / 1000);   // 2026-12-29 12:00 CST (before trackingSinceMs)
+ const tPostSec = Math.floor(Date.UTC(2026, 11, 31, 4, 0, 0) / 1000);  // 2026-12-31 12:00 CST (after trackingSinceMs)
+ const convDesktop = 'aaaaaaaa-1111-4111-8111-111111111111';
+ const convVariant = 'bbbbbbbb-2222-4222-8222-222222222222';
+
+ createConvDb(path.join(desktopConvDir, `${convDesktop}.db`), [[1, tPreSec], [2, tPostSec], [3, tPostSec + 30]], [
+  // Pre-tracking desktop generation (empty trajectory_source -> unattributed, NOT misattributed to newer account)
+  { stepIndex: 1, responseId: 'resp-pre-1', modelId: 'gemini-4-neon', input: 1000, output: 200, cacheRead: 8800, cacheWrite: 0, source: '' },
+  // Post-tracking desktop generation (empty trajectory_source -> defaultIsCli=false -> attributed via matchIdeTimeline)
+  { stepIndex: 2, responseId: 'resp-post-1', modelId: 'gemini-4-neon', input: 2000, output: 400, cacheRead: 17600, cacheWrite: 0, source: '' },
+  // Explicit CLI source inside desktop dir remains isCli=1 (unattributed when no CLI log matches)
+  { stepIndex: 3, responseId: 'resp-explicit-cli', modelId: 'gemini-4-carbon', input: 500, output: 100, cacheRead: 4400, cacheWrite: 0, source: 'CORTEX_TRAJECTORY_SOURCE_CLI' }
+ ]);
+
+ createConvDb(path.join(ideVariantConvDir, `${convVariant}.db`), [[1, tPostSec + 60]], [
+  { stepIndex: 1, responseId: 'resp-variant-1', modelId: 'gemini-4-helium', input: 3000, output: 500, cacheRead: 6500, cacheWrite: 0, source: '' }
+ ]);
+
+ // Duplicate resp-post-1 in tokscale cache + one cache-only entry to verify dedup via seenResponseIds
+ fs.writeFileSync(path.join(cacheDir, `${convDesktop}-hub.jsonl`), [
+  JSON.stringify({ responseId: 'resp-post-1', modelId: 'gemini-4-neon', input: 2000, output: 400, cacheRead: 17600, cacheWrite: 0, timestamp: new Date(tPostSec * 1000).toISOString() }),
+  JSON.stringify({ responseId: 'resp-cache-only', modelId: 'gemini-4-neon', input: 1000, output: 200, cacheRead: 800, cacheWrite: 0, timestamp: new Date((tPostSec + 120) * 1000).toISOString() })
+ ].join('\n'));
+
+ const ingestPayload = {
+  deviceId: 'remote-ssh-dev',
+  history: {
+   daily: [
+    { date: '2026-12-29', tokens: 10000, cost: 0.1, perClient: { antigravity: { tokens: 10000, cost: 0.1 } }, perModel: { 'gemini-4-neon': { tokens: 10000, cost: 0.1 } } },
+    { date: '2026-12-31', tokens: 37000, cost: 0.37, perClient: { antigravity: { tokens: 37000, cost: 0.37 } }, perModel: { 'gemini-4-neon': { tokens: 22000, cost: 0.22 }, 'gemini-4-carbon': { tokens: 5000, cost: 0.05 }, 'gemini-4-helium': { tokens: 10000, cost: 0.10 } } }
+   ]
+  }
+ };
+
+ const out = agy.buildAgyAccountsPayload(ingestPayload, {
+  homeDir: home,
+  stateDir,
+  env: {},
+  platform: 'linux',
+  timeZone: 'Asia/Shanghai',
+  nowMs: tPostSec * 1000 + 300_000
+ });
+
+ const dec29 = out.daily.find((d) => d.date === '2026-12-29');
+ assert.ok(dec29);
+ assert.equal(dec29.accounts.unattributed.tokens, 10000);
+ assert.equal(Object.hasOwn(dec29.accounts, acctKey), false);
+
+ const dec31 = out.daily.find((d) => d.date === '2026-12-31');
+ assert.ok(dec31);
+ // 20000 (resp-post-1, deduped!) + 10000 (resp-variant-1) + 2000 (resp-cache-only) = 32000
+ assert.equal(dec31.accounts[acctKey].tokens, 32000);
+ // Explicit CLI source with no CLI log stays unattributed (5000)
+ assert.equal(dec31.accounts.unattributed.tokens, 5000);
+
+ // getCachedGenerations (used by quota-windows.cjs) also reads cached Desktop .db rows cleanly without double-counting
+ const gens = agy.getCachedGenerations({ stateDir, env: {}, minTsSec: tPostSec - 10, maxTsSec: tPostSec + 300 });
+ const acctGenTokens = gens.filter((g) => g.accountKey === acctKey).reduce((s, g) => s + g.tokens, 0);
+ const unattrGenTokens = gens.filter((g) => g.accountKey === 'unattributed').reduce((s, g) => s + g.tokens, 0);
+ assert.equal(acctGenTokens, 32000);
+ assert.equal(unattrGenTokens, 5000);
 });

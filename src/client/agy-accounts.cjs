@@ -300,7 +300,9 @@ function discoverAgySources(options = {}) {
       if (!entry.isDirectory()) continue;
       if (!/^\.agy[^/\\]*-home$/i.test(entry.name)) continue;
       const candidate = path.join(homeDir, entry.name);
-      if (fs.existsSync(path.join(candidate, '.gemini', 'antigravity-cli'))) {
+      if (fs.existsSync(path.join(candidate, '.gemini', 'antigravity-cli'))
+        || fs.existsSync(path.join(candidate, '.gemini', 'antigravity'))
+        || fs.existsSync(path.join(candidate, '.gemini', 'antigravity-ide'))) {
         extraHomes.push(candidate);
       }
     }
@@ -308,7 +310,9 @@ function discoverAgySources(options = {}) {
 
   const geminiRoots = [primaryGemini];
   for (const extra of extraHomes) {
-    if (fs.existsSync(path.join(extra, 'antigravity-cli'))) {
+    if (fs.existsSync(path.join(extra, 'antigravity-cli'))
+      || fs.existsSync(path.join(extra, 'antigravity'))
+      || fs.existsSync(path.join(extra, 'antigravity-ide'))) {
       geminiRoots.push(extra);
     } else {
       geminiRoots.push(path.join(extra, '.gemini'));
@@ -318,6 +322,10 @@ function discoverAgySources(options = {}) {
 
   const cliLogDirs = uniqueExistingDirs(uniqueGeminiRoots.map((root) => path.join(root, 'antigravity-cli', 'log')));
   const cliConvDirs = uniqueExistingDirs(uniqueGeminiRoots.map((root) => path.join(root, 'antigravity-cli', 'conversations')));
+  const ideConvDirs = uniqueExistingDirs(uniqueGeminiRoots.flatMap((root) => [
+    path.join(root, 'antigravity', 'conversations'),
+    path.join(root, 'antigravity-ide', 'conversations')
+  ]));
   const cliOauthFiles = uniqueExistingFiles(uniqueGeminiRoots.flatMap((root) => [
     path.join(root, 'antigravity-cli', 'antigravity-oauth-token'),
     path.join(root, 'jetski-standalone-oauth-token')
@@ -326,7 +334,7 @@ function discoverAgySources(options = {}) {
   const ideCacheDirs = uniqueExistingDirs(tokscaleConfigDirs({ homeDir, env, platform })
     .map((dir) => path.join(dir, 'antigravity-cache', 'sessions')));
 
-  return { homeDir, geminiRoots: uniqueGeminiRoots, cliLogDirs, cliConvDirs, cliOauthFiles, ideStates, ideCacheDirs };
+  return { homeDir, geminiRoots: uniqueGeminiRoots, cliLogDirs, cliConvDirs, ideConvDirs, cliOauthFiles, ideStates, ideCacheDirs };
 }
 
 function readJsonSafe(file, fallback) {
@@ -1116,8 +1124,9 @@ function readTrajectoryTimestampMs(blobBytes) {
   return result;
 }
 
-function parseGenMetadataRow(bytes) {
+function parseGenMetadataRow(bytes, options = {}) {
   if (!(bytes instanceof Uint8Array) || !bytes.length) return null;
+  const defaultIsCli = options?.defaultIsCli !== false;
   let modelStart = -1;
   let modelEnd = -1;
   const linkedSteps = [];
@@ -1205,7 +1214,7 @@ function parseGenMetadataRow(bytes) {
     responseId,
     modelId: modelId || 'unknown',
     rootCascadeId,
-    isCli: trajectorySource ? trajectorySource.includes('CLI') : true,
+    isCli: trajectorySource ? trajectorySource.includes('CLI') : defaultIsCli,
     linkedSteps,
     lastStepIndex,
     genTsMs,
@@ -1379,7 +1388,7 @@ function parseCliLogFile(filePath) {
   return { windows, accounts };
 }
 
-function parseConversationDb(filePath) {
+function parseConversationDb(filePath, options = {}) {
   const sqlite = loadSqlite();
   if (!sqlite) return null;
   const convId = path.basename(filePath, '.db').toLowerCase();
@@ -1414,7 +1423,7 @@ function parseConversationDb(filePath) {
 
     const records = [];
     for (const row of db.prepare('SELECT data FROM gen_metadata WHERE length(data) <= ? ORDER BY idx').iterate(MAX_RECORD_BYTES)) {
-      const gen = parseGenMetadataRow(row.data);
+      const gen = parseGenMetadataRow(row.data, options);
       if (!gen) continue;
       let tsMs = gen.genTsMs;
       if (!tsMs && gen.linkedSteps.length > 0) {
@@ -1709,27 +1718,30 @@ function scanAgyAccounts(options = {}) {
 
   const liveDbs = new Set();
   const liveDbList = []; // [fp, convId]
-  for (const dir of sources.cliConvDirs) {
+  const scanConvDir = (dir, defaultIsCli) => {
     let entries;
-    try { entries = fs.readdirSync(dir); } catch { continue; }
+    try { entries = fs.readdirSync(dir); } catch { return; }
     for (let i = 0; i < entries.length; i += 1) {
       const name = entries[i];
       if (!name.endsWith('.db')) continue;
       const fp = path.join(dir, name);
+      if (liveDbs.has(fp)) continue;
       const stamp = databaseStamp(fp);
       if (!stamp) continue;
       liveDbs.add(fp);
       liveDbList.push([fp, name.slice(0, -3).toLowerCase()]);
       const cached = cache.dbs[fp];
       if (!cached || cached.stamp !== stamp) {
-        const records = parseConversationDb(fp);
+        const records = parseConversationDb(fp, { defaultIsCli });
         if (records !== null) {
           cache.dbs[fp] = encodeDbCacheEntry(cache, modelIndex, records, stamp);
           cacheDirty = true;
         }
       }
     }
-  }
+  };
+  for (const dir of sources.cliConvDirs || []) scanConvDir(dir, true);
+  for (const dir of sources.ideConvDirs || []) scanConvDir(dir, false);
   for (const fp of Object.keys(cache.dbs)) {
     if (!liveDbs.has(fp)) { delete cache.dbs[fp]; cacheDirty = true; }
   }
@@ -1774,9 +1786,10 @@ function scanAgyAccounts(options = {}) {
   }
 
   const sourcesKey = [
-    ...sources.cliLogDirs, '|',
-    ...sources.cliConvDirs, '|',
-    ...sources.ideCacheDirs
+    ...(sources.cliLogDirs || []), '|',
+    ...(sources.cliConvDirs || []), '|',
+    ...(sources.ideConvDirs || []), '|',
+    ...(sources.ideCacheDirs || [])
   ].join(';');
   const tlSig = timelineSignature(timeline);
   const prevScan = mem.lastScan;

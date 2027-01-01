@@ -30,6 +30,8 @@ const {
   publicUser,
   publicDeviceId,
   combinePeriods,
+  buildAccountMergeMap,
+  remapAccountHistoryMap,
   buildPublicQuotaWindows,
   projectPublicStats,
   buildPublicAccounts,
@@ -604,6 +606,7 @@ async function createApp(options = {}) {
 
     const bulk = archive.readAllSnapshotData();
     const quotaRows = archive.readQuotaWindows(now);
+    const accountMergeMap = buildAccountMergeMap(groupsConfig);
     const accounts = buildPublicAccounts(bulk.accountKeys, groupsConfig, privateAccounts);
     const validUserIds = new Set(users.map((u) => u.id));
     const quotaWindows = buildPublicQuotaWindows(quotaRows, groupsConfig, privateAccounts, validUserIds, accounts);
@@ -625,7 +628,7 @@ async function createApp(options = {}) {
       hubs.get(user.id),
       (deviceId) => deviceNames[nameKey(user.id, deviceId)],
       (deviceId) => bulk.deviceHistory[user.id]?.[deviceId] || { daily: [], monthly: [] },
-      (deviceId) => bulk.deviceAccountHistory[user.id]?.[deviceId] || {},
+      (deviceId) => remapAccountHistoryMap(bulk.deviceAccountHistory[user.id]?.[deviceId] || {}, accountMergeMap, 'month'),
       {
         now,
         staleAfterMs: STALE_AFTER_MS,
@@ -646,12 +649,14 @@ async function createApp(options = {}) {
       periods: Object.fromEntries(['today', 'month', 'allTime'].map((period) => [period, combinePeriods(people.map((person) => person.periods[period]))])),
       history: Object.fromEntries(users.map((user) => {
         const uHist = bulk.userHistory[user.id] || { daily: [], monthly: [] };
-        const uAcct = bulk.userAccountHistory[user.id] || { daily: {}, monthly: {} };
-        const hasAccounts = Object.keys(uAcct.daily).length > 0 || Object.keys(uAcct.monthly).length > 0;
+        const rawUAcct = bulk.userAccountHistory[user.id] || { daily: {}, monthly: {} };
+        const uAcctDaily = remapAccountHistoryMap(rawUAcct.daily, accountMergeMap, 'date');
+        const uAcctMonthly = remapAccountHistoryMap(rawUAcct.monthly, accountMergeMap, 'month');
+        const hasAccounts = Object.keys(uAcctDaily).length > 0 || Object.keys(uAcctMonthly).length > 0;
         return [user.id, {
           daily: uHist.daily,
           monthly: uHist.monthly,
-          ...(hasAccounts ? { accounts: { daily: uAcct.daily, monthly: uAcct.monthly } } : {})
+          ...(hasAccounts ? { accounts: { daily: uAcctDaily, monthly: uAcctMonthly } } : {})
         }];
       })),
       ...(quotaWindows ? { quotaWindows } : {})
@@ -669,6 +674,7 @@ async function createApp(options = {}) {
       rawBuf,
       gzipBuf,
       etag,
+      accountMergeMap,
       defaultMonthlyShare: null,
       nextExpiryAt
     };
@@ -1284,9 +1290,10 @@ async function createApp(options = {}) {
       if (!group && !account && !usersParam && !clients && !month) {
         return sendCachedJson(req, res, getDefaultMonthlyShareEntry(cacheEntry, now), PUBLIC_CACHE_CONTROL);
       }
+      const canonicalAccount = account ? (cacheEntry.accountMergeMap.get(account) || account) : '';
       const value = buildMonthlyShareSnapshot(cacheEntry.internal, {
         group,
-        account,
+        account: canonicalAccount,
         users: usersParam,
         clients,
         month,

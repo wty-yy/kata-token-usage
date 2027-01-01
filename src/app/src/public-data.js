@@ -13,6 +13,13 @@ const STORED_ACCOUNT_KEY_RE = /^(?:(?:agy|codex)_[0-9a-f]{12}|unattributed)$/;
 const QUOTA_PROVIDERS = new Set(['antigravity', 'codex']);
 const QUOTA_WINDOW_KINDS = new Set(['5h', '7d']);
 const QUOTA_SOURCES = new Set(['oauth', 'rpc', 'cli', 'log429', 'codex_jsonl']);
+const QUOTA_SOURCE_RANK = Object.freeze({
+  log429: 1,
+  cli: 2,
+  codex_jsonl: 3,
+  rpc: 4,
+  oauth: 5
+});
 const QUOTA_POOL_RE = /^[a-z0-9_-]{1,32}$/;
 const GROUP_ID_RE = /^[a-z0-9-]{1,40}$/;
 const CLIENT_VERSION_RE = /^[0-9a-f]{16,64}$/;
@@ -621,10 +628,290 @@ function mergeQuotaPoints(existingPts, incomingPts, maxPts, windowMin, incomingS
   return thinQuotaPoints(combined, maxPts, splitDt);
 }
 
+function buildAccountMergeMap(groupsConfig = {}) {
+  const configured = (groupsConfig && typeof groupsConfig.accounts === 'object' && groupsConfig.accounts) || {};
+  const parentSet = new Set();
+  for (const [rawParent, cfg] of Object.entries(configured)) {
+    const parentId = String(rawParent || '').trim().toLowerCase();
+    if (!ACCOUNT_KEY_RE.test(parentId) || !cfg || typeof cfg !== 'object' || !Array.isArray(cfg.members)) continue;
+    const parentProv = providerForAccountKey(parentId);
+    const hasValidMember = cfg.members.some((raw) => {
+      const m = String(raw || '').trim().toLowerCase();
+      return ACCOUNT_KEY_RE.test(m) && m !== parentId && providerForAccountKey(m) === parentProv;
+    });
+    if (hasValidMember) parentSet.add(parentId);
+  }
+  const mergeMap = new Map();
+  for (const [rawParent, cfg] of Object.entries(configured)) {
+    const parentId = String(rawParent || '').trim().toLowerCase();
+    if (!parentSet.has(parentId)) continue;
+    const parentProv = providerForAccountKey(parentId);
+    for (const rawMember of cfg.members) {
+      const memberId = String(rawMember || '').trim().toLowerCase();
+      if (!ACCOUNT_KEY_RE.test(memberId)) continue;
+      if (memberId === parentId) continue;
+      if (providerForAccountKey(memberId) !== parentProv) continue;
+      if (parentSet.has(memberId)) continue; // Reject chains/cycles
+      if (mergeMap.has(memberId)) continue; // First configured parent wins
+      mergeMap.set(memberId, parentId);
+    }
+  }
+  return mergeMap;
+}
+
+function buildParentMembersMap(mergeMap) {
+  const byParent = new Map();
+  if (!(mergeMap instanceof Map)) return byParent;
+  for (const [memberId, parentId] of mergeMap.entries()) {
+    let list = byParent.get(parentId);
+    if (!list) {
+      list = [];
+      byParent.set(parentId, list);
+    }
+    list.push(memberId);
+  }
+  return byParent;
+}
+
+function resolvePrivatePlanForIds(ids, privateMeta = {}) {
+  let bestPlan = '';
+  let bestSec = -Infinity;
+  for (const cid of ids) {
+    const p = cleanLabel(privateMeta?.[cid]?.plan, 40);
+    if (!p) continue;
+    const sec = parseEpochSec(privateMeta?.[cid]?.planUpdatedAt);
+    const effSec = Number.isFinite(sec) ? sec : 0;
+    if (!bestPlan || isUltraPlanUpgrade(bestPlan, p)) {
+      bestPlan = p;
+      bestSec = Math.max(bestSec, effSec);
+    } else if (!isUltraPlanDowngrade(bestPlan, p) && effSec >= bestSec) {
+      bestPlan = p;
+      bestSec = effSec;
+    }
+  }
+  return { plan: bestPlan, planSec: bestSec };
+}
+
+function mergeAccountRowBucket(bucketMap, row, key) {
+  const bucket = row?.[key];
+  if (!bucket) return;
+  let current = bucketMap[bucket];
+  if (!current) {
+    current = {
+      [key]: bucket,
+      tokens: 0,
+      cost: 0,
+      messages: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      unclassifiedTokens: 0,
+      perModel: Object.create(null)
+    };
+    bucketMap[bucket] = current;
+  }
+  current.tokens += number(row.tokens);
+  current.cost += number(row.cost);
+  current.messages += number(row.messages);
+  current.cacheReadTokens += number(row.cacheReadTokens);
+  current.cacheWriteTokens += number(row.cacheWriteTokens);
+  current.outputTokens += number(row.outputTokens);
+  current.unclassifiedTokens += number(row.unclassifiedTokens);
+  if (row.perModel && typeof row.perModel === 'object') {
+    for (const model of Object.keys(row.perModel)) {
+      const stats = row.perModel[model];
+      if (!stats || typeof stats !== 'object') continue;
+      let dst = current.perModel[model];
+      if (!dst) {
+        dst = { tokens: 0, cost: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, unclassifiedTokens: 0 };
+        current.perModel[model] = dst;
+      }
+      dst.tokens += number(stats.tokens);
+      dst.cost += number(stats.cost);
+      dst.cacheReadTokens += number(stats.cacheReadTokens);
+      dst.cacheWriteTokens += number(stats.cacheWriteTokens);
+      dst.outputTokens += number(stats.outputTokens);
+      dst.unclassifiedTokens += number(stats.unclassifiedTokens);
+    }
+  }
+}
+
+function remapAccountHistoryMap(acctMap, mergeMap, key = 'month') {
+  if (!acctMap || typeof acctMap !== 'object' || !(mergeMap instanceof Map) || mergeMap.size === 0) {
+    return acctMap || {};
+  }
+  let needsRemap = false;
+  for (const acctKey of Object.keys(acctMap)) {
+    if (mergeMap.has(acctKey)) {
+      needsRemap = true;
+      break;
+    }
+  }
+  if (!needsRemap) return acctMap;
+
+  const grouped = Object.create(null);
+  for (const [acctKey, rows] of Object.entries(acctMap)) {
+    const canonical = mergeMap.get(acctKey) || acctKey;
+    let lists = grouped[canonical];
+    if (!lists) {
+      lists = [];
+      grouped[canonical] = lists;
+    }
+    if (Array.isArray(rows) && rows.length > 0) lists.push(rows);
+  }
+
+  const out = {};
+  for (const canonical of Object.keys(grouped)) {
+    const lists = grouped[canonical];
+    if (lists.length === 0) {
+      out[canonical] = [];
+    } else if (lists.length === 1) {
+      out[canonical] = lists[0];
+    } else {
+      const buckets = Object.create(null);
+      for (const rows of lists) {
+        for (const row of rows) mergeAccountRowBucket(buckets, row, key);
+      }
+      out[canonical] = Object.keys(buckets).sort().map((b) => buckets[b]);
+    }
+  }
+  return out;
+}
+
+function mergeQuotaWindowCluster(clusterRows, canonicalAccountKey, windowKind) {
+  if (clusterRows.length === 1) return clusterRows[0];
+
+  const ranked = [...clusterRows].sort((a, b) => {
+    const aNon429 = a.source === 'log429' ? 0 : 1;
+    const bNon429 = b.source === 'log429' ? 0 : 1;
+    if (bNon429 !== aNon429) return bNon429 - aNon429;
+    const aParent = a.accountKey === canonicalAccountKey ? 1 : 0;
+    const bParent = b.accountKey === canonicalAccountKey ? 1 : 0;
+    if (bParent !== aParent) return bParent - aParent;
+    return ((b.lastObservedSec || 0) - (a.lastObservedSec || 0))
+      || ((QUOTA_SOURCE_RANK[b.source] || 1) - (QUOTA_SOURCE_RANK[a.source] || 1));
+  });
+  const anchor = ranked[0];
+  const startSec = anchor.startSec;
+  const resetSec = anchor.resetSec;
+  const windowMin = anchor.windowMin;
+  const maxPts = windowKind === '5h' ? 20 : 36;
+
+  let refillAtSec = 0;
+  for (const r of clusterRows) {
+    if (typeof r.refillAtSec === 'number' && Number.isSafeInteger(r.refillAtSec) && r.refillAtSec > 0) {
+      const clamped = Math.max(startSec, Math.min(resetSec, r.refillAtSec));
+      if (clamped > refillAtSec) refillAtSec = clamped;
+    }
+  }
+  const refillDtMin = refillAtSec > 0
+    ? Math.max(0, Math.round((refillAtSec - startSec) / 60))
+    : null;
+
+  const devices = {};
+  for (const r of clusterRows) {
+    if (!r.devices || typeof r.devices !== 'object') continue;
+    for (const [dk, dev] of Object.entries(r.devices)) {
+      if (!dev || typeof dev !== 'object' || typeof dev.u !== 'string' || !dev.u) continue;
+      const prev = devices[dk];
+      if (!prev) {
+        devices[dk] = {
+          u: dev.u,
+          t: Math.round(number(dev.t)),
+          c: number(dev.c),
+          msg: Math.round(number(dev.msg)),
+          at: number(dev.at)
+        };
+      } else {
+        prev.t += Math.round(number(dev.t));
+        prev.c += number(dev.c);
+        prev.msg += Math.round(number(dev.msg));
+        prev.at = Math.max(prev.at, number(dev.at));
+      }
+    }
+  }
+
+  let liveRows = clusterRows;
+  if (refillAtSec > 0) {
+    const postOrRefill = clusterRows.filter((r) => (r.refillAtSec || 0) > 0 || (r.lastObservedSec || 0) > refillAtSec);
+    if (postOrRefill.length > 0) liveRows = postOrRefill;
+  }
+
+  let mergedPts = [];
+  let lastObservedSec = 0;
+  let maxUsedTenths = 0;
+  let bestSource = QUOTA_SOURCES.has(anchor.source) ? anchor.source : 'oauth';
+  let bestSourceObs = -1;
+  let bestSourceRank = -1;
+
+  for (const r of liveRows) {
+    const shiftMin = Math.round((r.startSec - startSec) / 60);
+    mergedPts = mergeQuotaPoints(mergedPts, r.pts, maxPts, windowMin, shiftMin, 0, refillDtMin);
+    const obs = r.lastObservedSec || 0;
+    if (obs > lastObservedSec) lastObservedSec = obs;
+    maxUsedTenths = Math.max(maxUsedTenths, Math.round(number(r.maxUsedTenths)));
+    const src = QUOTA_SOURCES.has(r.source) ? r.source : 'oauth';
+    const rank = QUOTA_SOURCE_RANK[src] || 1;
+    const isBetterSrc = (src !== 'log429' && bestSource === 'log429')
+      || ((src === 'log429') === (bestSource === 'log429') && (obs > bestSourceObs || (obs === bestSourceObs && rank > bestSourceRank)));
+    if (isBetterSrc) {
+      bestSource = src;
+      bestSourceObs = obs;
+      bestSourceRank = rank;
+    }
+  }
+
+  const lastPtUsed = mergedPts.length > 0 ? mergedPts[mergedPts.length - 1][1] : 0;
+  maxUsedTenths = (refillAtSec > 0 && mergedPts.length > 0)
+    ? lastPtUsed
+    : Math.min(1000, Math.max(maxUsedTenths, lastPtUsed));
+
+  let plan = '';
+  let planObs = 0;
+  for (const r of [...clusterRows].sort((a, b) => (a.lastObservedSec || 0) - (b.lastObservedSec || 0))) {
+    const pl = cleanLabel(r.plan, 48);
+    if (!pl) continue;
+    const obs = r.lastObservedSec || 0;
+    if (!isUltraPlanDowngrade(plan, pl) && (!plan || isUltraPlanUpgrade(plan, pl) || obs >= planObs)) {
+      plan = pl;
+      planObs = Math.max(obs, planObs);
+    }
+  }
+
+  let poolLabel = cleanLabel(anchor.poolLabel, 48);
+  if (!poolLabel) {
+    for (const r of clusterRows) {
+      const lb = cleanLabel(r.poolLabel, 48);
+      if (lb) { poolLabel = lb; break; }
+    }
+  }
+
+  return {
+    provider: anchor.provider,
+    accountKey: canonicalAccountKey,
+    pool: anchor.pool,
+    windowKind,
+    windowKey: anchor.windowKey,
+    startSec,
+    resetSec,
+    windowMin,
+    plan,
+    maxUsedTenths,
+    lastObservedSec,
+    refillAtSec,
+    poolLabel: poolLabel || anchor.pool,
+    source: bestSource,
+    pts: mergedPts,
+    devices
+  };
+}
+
 function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, validUserIds = null, publicAccounts = []) {
   if (!Array.isArray(rows) || rows.length === 0) return null;
 
   const configured = (groupsConfig && typeof groupsConfig.accounts === 'object' && groupsConfig.accounts) || {};
+  const mergeMap = buildAccountMergeMap(groupsConfig);
+  const membersByParent = buildParentMembersMap(mergeMap);
   const validUsers = validUserIds instanceof Set
     ? validUserIds
     : Array.isArray(validUserIds)
@@ -645,12 +932,13 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
   for (const row of rows) {
     if (!row || !QUOTA_PROVIDERS.has(row.provider) || !QUOTA_ACCOUNT_KEY_RE.test(row.accountKey || '')) continue;
     if (!QUOTA_POOL_RE.test(row.pool || '') || !QUOTA_WINDOW_KINDS.has(row.windowKind)) continue;
-    const key = `${row.provider}\u0000${row.accountKey}\u0000${row.pool}\u0000${row.windowKind}`;
+    const canonicalAccountKey = mergeMap.get(row.accountKey) || row.accountKey;
+    const key = `${row.provider}\u0000${canonicalAccountKey}\u0000${row.pool}\u0000${row.windowKind}`;
     let bucket = seriesMap.get(key);
     if (!bucket) {
       bucket = {
         provider: row.provider,
-        accountKey: row.accountKey,
+        accountKey: canonicalAccountKey,
         pool: row.pool,
         windowKind: row.windowKind,
         rows: []
@@ -669,7 +957,18 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
   for (const key of seriesKeys) {
     const bucket = seriesMap.get(key);
     bucket.rows.sort((a, b) => (a.resetSec - b.resetSec) || (a.startSec - b.startSec));
-    const retained = bucket.windowKind === '5h' ? bucket.rows.slice(-24) : bucket.rows;
+    const tol = bucket.windowKind === '5h' ? 300 : 900;
+    const clustered = [];
+    for (const row of bucket.rows) {
+      const prev = clustered[clustered.length - 1];
+      if (prev && Math.abs(row.resetSec - prev.anchorResetSec) <= tol) {
+        prev.rows.push(row);
+      } else {
+        clustered.push({ anchorResetSec: row.resetSec, rows: [row] });
+      }
+    }
+    const mergedRows = clustered.map((c) => mergeQuotaWindowCluster(c.rows, bucket.accountKey, bucket.windowKind));
+    const retained = bucket.windowKind === '5h' ? mergedRows.slice(-24) : mergedRows;
     if (retained.length === 0) continue;
 
     const maxPts = bucket.windowKind === '5h' ? 16 : 32;
@@ -820,8 +1119,10 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
       }
       usedAliases.add(alias);
     }
-    const privatePlan = cleanLabel(privateMeta?.[id]?.plan, 40);
-    const privatePlanSec = parseEpochSec(privateMeta?.[id]?.planUpdatedAt);
+    const { plan: privatePlan, planSec: privatePlanSec } = resolvePrivatePlanForIds(
+      [id, ...(membersByParent.get(id) || [])],
+      privateMeta
+    );
     const existingPlan = existingPlanMap.get(id) || '';
     let plan = info.plan || '';
     if (privatePlan) {
@@ -855,9 +1156,15 @@ function buildPublicQuotaWindows(rows, groupsConfig = {}, privateMeta = {}, vali
 
 function buildPublicAccounts(observedKeys, groupsConfig = {}, privateMeta = {}) {
   const configured = (groupsConfig && typeof groupsConfig.accounts === 'object' && groupsConfig.accounts) || {};
+  const mergeMap = buildAccountMergeMap(groupsConfig);
+  const membersByParent = buildParentMembersMap(mergeMap);
   const keySet = new Set();
-  for (const k of observedKeys || []) if (ACCOUNT_KEY_RE.test(k)) keySet.add(k);
-  for (const k of Object.keys(configured)) if (ACCOUNT_KEY_RE.test(k)) keySet.add(k);
+  for (const k of observedKeys || []) {
+    if (ACCOUNT_KEY_RE.test(k)) keySet.add(mergeMap.get(k) || k);
+  }
+  for (const k of Object.keys(configured)) {
+    if (ACCOUNT_KEY_RE.test(k) && !mergeMap.has(k)) keySet.add(k);
+  }
 
   const sorted = sortAccountIdsByPriority(keySet, configured, privateMeta);
 
@@ -874,7 +1181,7 @@ function buildPublicAccounts(observedKeys, groupsConfig = {}, privateMeta = {}) 
   let codexAutoIndex = 1;
   return sorted.map((id) => {
     const provider = providerForAccountKey(id);
-    const plan = cleanLabel(privateMeta?.[id]?.plan, 40);
+    const { plan } = resolvePrivatePlanForIds([id, ...(membersByParent.get(id) || [])], privateMeta);
     const rawAlias = typeof configured[id] === 'string' ? configured[id] : configured[id]?.alias;
     const configuredAlias = cleanLabel(rawAlias, 60);
     const maskedHint = sanitizeMaskedEmailHint(privateMeta?.[id]?.hint);
@@ -897,6 +1204,7 @@ function buildPublicAccounts(observedKeys, groupsConfig = {}, privateMeta = {}) 
 
 function normalizeGroupsConfig(rawConfig, users = [], publicAccounts = []) {
   const rawGroups = Array.isArray(rawConfig?.groups) ? rawConfig.groups : [];
+  const mergeMap = buildAccountMergeMap(rawConfig);
   const validUserIds = new Set(users.map((u) => u.id));
   const validAccountIds = new Set(publicAccounts.map((a) => a.id));
   const seenIds = new Set();
@@ -911,7 +1219,8 @@ function normalizeGroupsConfig(rawConfig, users = [], publicAccounts = []) {
     if (mode === 'accounts') {
       const accounts = [...new Set((Array.isArray(raw.accounts) ? raw.accounts : [])
         .map((a) => String(a || '').trim().toLowerCase())
-        .filter((a) => ACCOUNT_KEY_RE.test(a) && (validAccountIds.size === 0 || validAccountIds.has(a) || true)))];
+        .filter((a) => ACCOUNT_KEY_RE.test(a) && (validAccountIds.size === 0 || validAccountIds.has(a) || true))
+        .map((a) => mergeMap.get(a) || a))];
       if (accounts.length === 0) continue;
       const clients = [...new Set(accounts.map(providerForAccountKey))];
       seenIds.add(id);
@@ -1276,6 +1585,8 @@ module.exports = {
   isMidCycleQuotaDrop,
   thinQuotaPoints,
   mergeQuotaPoints,
+  buildAccountMergeMap,
+  remapAccountHistoryMap,
   buildPublicQuotaWindows,
   projectPublicStats,
   buildPublicAccounts,

@@ -5013,3 +5013,196 @@ test('deploy/backfill-unattributed.js --from-account: list, dry-run, atomic appl
   ]);
   assert.equal(liveApp.archive.readAccounts('user-a', 'monthly', 'dev-ubuntu')[rightAcct][0].tokens, 5200);
 });
+
+test('groups.json accounts[parent].members merges family member usage, quotaWindows, and monthly-share into parent account while keeping raw SQLite separate', async (t) => {
+  const { buildAccountMergeMap } = require('../src/public-data');
+  const parentAcct = 'agy_41d9ebd38793';
+  const memberAcct = 'agy_28c6786742db';
+  const otherAgyAcct = 'agy_cc408f0e6cb1';
+  const codexAcct = 'codex_112233445566';
+
+  // Validation unit checks: rejects self-merge, cross-provider, chains, cycles, invalid keys, and keeps first parent on duplicate
+  const badMap = buildAccountMergeMap({
+    accounts: {
+      [parentAcct]: { alias: 'wt***33@gmail.com', members: [parentAcct, codexAcct, 'invalid_key', memberAcct] },
+      [otherAgyAcct]: { alias: 'yy***51@gmail.com', members: [memberAcct, 'agy_aabbccddeeff'] },
+      agy_aabbccddeeff: { alias: 'chained', members: ['agy_112233445566'] },
+      agy_001122334455: { alias: 'cyc1', members: ['agy_554433221100'] },
+      agy_554433221100: { alias: 'cyc2', members: ['agy_001122334455'] }
+    }
+  });
+  assert.equal(badMap.get(memberAcct), parentAcct, 'first parent wins and self/cross-provider/invalid rejected');
+  assert.equal(badMap.has(parentAcct), false);
+  assert.equal(badMap.has(codexAcct), false);
+  assert.equal(badMap.has('agy_aabbccddeeff'), false, 'chained parent cannot be merged as a member');
+  assert.equal(badMap.get('agy_112233445566'), 'agy_aabbccddeeff');
+  assert.equal(badMap.has('agy_001122334455'), false, 'cycle rejected');
+  assert.equal(badMap.has('agy_554433221100'), false, 'cycle rejected');
+
+  const nowMs = Date.parse('2026-12-31T12:00:00+08:00');
+  const start7d = Math.floor(Date.parse('2026-12-25T21:28:00+08:00') / 1000);
+  const reset7d = start7d + 7 * 86400;
+  const obsParent = start7d + 5 * 86400;
+  const obsMember = start7d + 5 * 86400 + 600;
+
+  const groupsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'token-usage-family-merge-'));
+  t.after(() => fs.rmSync(groupsDir, { recursive: true, force: true }));
+  const groupsFile = path.join(groupsDir, 'groups.json');
+  fs.writeFileSync(groupsFile, JSON.stringify({
+    accounts: {
+      [parentAcct]: { alias: 'wt***33@gmail.com', members: [memberAcct] },
+      [memberAcct]: { alias: 'cl***19@gmail.com' },
+      [otherAgyAcct]: { alias: 'yy***51@gmail.com' }
+    },
+    groups: []
+  }, null, 2));
+
+  for (const schemaVersion of [1, 2]) {
+    const { app, request } = await fixture(t, { groupsFile, now: () => nowMs, publicStatsSchema: schemaVersion });
+
+    // user-a uses BOTH parentAcct and memberAcct on the same device on 2026-12-30 (verifies same-device + same-user merging without overwrite!)
+    const userAPayload = {
+      ...payload('pc-a', 700_000),
+      displayName: 'A 主机',
+      history: {
+        daily: [{
+          date: '2026-12-30', tokens: 700_000, cost: 1.4, messages: 14,
+          cacheReadTokens: 350_000, cacheWriteTokens: 0, outputTokens: 1400, tokenComponentsAvailable: true,
+          perClient: { antigravity: { tokens: 700_000, cost: 1.4, cacheReadTokens: 350_000, cacheWriteTokens: 0, outputTokens: 1400 } },
+          perModel: { 'gemini-4-neon': { tokens: 700_000, cost: 1.4 } }
+        }],
+        monthly: [{
+          month: '2026-12', tokens: 700_000, cost: 1.4, messages: 14,
+          cacheReadTokens: 350_000, cacheWriteTokens: 0, outputTokens: 1400, tokenComponentsAvailable: true,
+          perClient: { antigravity: { tokens: 700_000, cost: 1.4, cacheReadTokens: 350_000, cacheWriteTokens: 0, outputTokens: 1400 } },
+          perModel: { 'gemini-4-neon': { tokens: 700_000, cost: 1.4 } }
+        }]
+      },
+      agyAccounts: {
+        version: 1,
+        accounts: {
+          [parentAcct]: { hint: 'wt***33@gmail.com', provider: 'antigravity', plan: 'Google AI Ultra', lastSeen: '2026-12-30T10:00:00Z' },
+          [memberAcct]: { hint: 'cl***19@gmail.com', provider: 'antigravity', plan: 'Google AI Ultra (20x)', lastSeen: '2026-12-30T11:00:00Z' }
+        },
+        daily: [{
+          date: '2026-12-30',
+          accounts: {
+            [parentAcct]: { tokens: 500_000, cost: 1.0, messages: 10, cacheReadTokens: 250_000, cacheWriteTokens: 0, outputTokens: 1000, perModel: { 'gemini-4-neon': { tokens: 500_000, cost: 1.0 } } },
+            [memberAcct]: { tokens: 200_000, cost: 0.4, messages: 4, cacheReadTokens: 100_000, cacheWriteTokens: 0, outputTokens: 400, perModel: { 'gemini-4-neon': { tokens: 200_000, cost: 0.4 } } }
+          }
+        }]
+      },
+      quotaWindows: {
+        version: 1,
+        windows: [
+          {
+            provider: 'antigravity', accountKey: parentAcct, pool: 'gemini', poolLabel: 'Gemini', kind: '7d',
+            windowMin: 10080, startSec: start7d, resetSec: reset7d, plan: 'Google AI Ultra', source: 'oauth',
+            observedAtSec: obsParent, pts: [[60, 100], [7200, 620]], tokens: 500_000, cost: 1.0, messages: 10
+          },
+          {
+            provider: 'antigravity', accountKey: memberAcct, pool: 'gemini', poolLabel: 'Gemini', kind: '7d',
+            windowMin: 10080, startSec: start7d, resetSec: reset7d + 3, plan: 'Google AI Ultra (20x)', source: 'rpc',
+            observedAtSec: obsParent + 120, pts: [[7210, 640]], tokens: 200_000, cost: 0.4, messages: 4
+          }
+        ]
+      }
+    };
+
+    // user-b only uses family member account memberAcct
+    const userBPayload = {
+      ...payload('pc-b', 300_000),
+      displayName: 'B 服务器',
+      history: {
+        daily: [{
+          date: '2026-12-30', tokens: 300_000, cost: 0.6, messages: 6,
+          cacheReadTokens: 150_000, cacheWriteTokens: 0, outputTokens: 600, tokenComponentsAvailable: true,
+          perClient: { antigravity: { tokens: 300_000, cost: 0.6, cacheReadTokens: 150_000, cacheWriteTokens: 0, outputTokens: 600 } },
+          perModel: { 'gemini-4-carbon': { tokens: 300_000, cost: 0.6 } }
+        }],
+        monthly: [{
+          month: '2026-12', tokens: 300_000, cost: 0.6, messages: 6,
+          cacheReadTokens: 150_000, cacheWriteTokens: 0, outputTokens: 600, tokenComponentsAvailable: true,
+          perClient: { antigravity: { tokens: 300_000, cost: 0.6, cacheReadTokens: 150_000, cacheWriteTokens: 0, outputTokens: 600 } },
+          perModel: { 'gemini-4-carbon': { tokens: 300_000, cost: 0.6 } }
+        }]
+      },
+      agyAccounts: {
+        version: 1,
+        accounts: {
+          [memberAcct]: { hint: 'cl***19@gmail.com', provider: 'antigravity', plan: 'Google AI Ultra (20x)', lastSeen: '2026-12-30T12:00:00Z' }
+        },
+        daily: [{
+          date: '2026-12-30',
+          accounts: {
+            [memberAcct]: { tokens: 300_000, cost: 0.6, messages: 6, cacheReadTokens: 150_000, cacheWriteTokens: 0, outputTokens: 600, perModel: { 'gemini-4-carbon': { tokens: 300_000, cost: 0.6 } } }
+          }
+        }]
+      },
+      quotaWindows: {
+        version: 1,
+        windows: [{
+          provider: 'antigravity', accountKey: memberAcct, pool: 'gemini', poolLabel: 'Gemini', kind: '7d',
+          windowMin: 10080, startSec: start7d, resetSec: reset7d + 2, plan: 'Google AI Ultra (20x)', source: 'rpc',
+          observedAtSec: obsMember, pts: [[7210, 680]], tokens: 300_000, cost: 0.6, messages: 6
+        }]
+      }
+    };
+
+    assert.equal((await request('/api/ingest', users[0], userAPayload)).status, 200);
+    assert.equal((await request('/api/ingest', users[1], userBPayload)).status, 200);
+
+    // Raw SQLite keeps parentAcct and memberAcct completely separate
+    assert.deepEqual(app.archive.listAccountKeys(), [memberAcct, parentAcct].sort());
+    assert.equal(app.archive.readAccounts('user-b', 'daily')[memberAcct][0].tokens, 300_000);
+    assert.equal(app.archive.readAccounts('user-b', 'daily')[parentAcct], undefined);
+
+    // Public stats merges memberAcct into parentAcct cleanly (zero duplicate cl***19 pill, zero groups)
+    const stats = await (await request('/api/public/stats')).json();
+    assert.deepEqual(stats.groups, []);
+    assert.deepEqual(stats.accounts.map((a) => a.id), [parentAcct, otherAgyAcct]);
+    const pubParent = stats.accounts.find((a) => a.id === parentAcct);
+    assert.equal(pubParent.alias, 'wt***33@gmail.com');
+    assert.equal(pubParent.plan, 'Google AI Ultra (20x)', 'upgraded specific Ultra plan from member must propagate');
+
+    // Device monthly & user daily accountHistory are merged into parentAcct with no memberAcct key left
+    const devA = stats.users.find((u) => u.id === 'user-a').devices[0];
+    const devB = stats.users.find((u) => u.id === 'user-b').devices[0];
+    assert.equal(devA.accountHistory[memberAcct], undefined);
+    assert.equal(devA.accountHistory[parentAcct][0].tokens, 700_000);
+    assert.equal(devB.accountHistory[memberAcct], undefined);
+    assert.equal(devB.accountHistory[parentAcct][0].tokens, 300_000);
+    assert.equal(stats.history['user-a'].accounts.daily[memberAcct], undefined);
+    assert.equal(stats.history['user-a'].accounts.daily[parentAcct][0].tokens, 700_000);
+    assert.equal(stats.history['user-b'].accounts.daily[memberAcct], undefined);
+    assert.equal(stats.history['user-b'].accounts.daily[parentAcct][0].tokens, 300_000);
+
+    // Merged quotaWindows clusters parent + member into ONE parent series, freshest obs (680), summed tokens across both accounts & users!
+    assert.deepEqual(stats.quotaWindows.accounts.map((a) => a.id), [parentAcct]);
+    assert.equal(stats.quotaWindows.series.length, 1);
+    const s = stats.quotaWindows.series[0];
+    assert.equal(s.a, parentAcct);
+    assert.equal(s.plan, 'Google AI Ultra (20x)');
+    assert.equal(s.w.length, 1, 'within-tolerance parent & member 7d windows must merge into one cluster');
+    assert.equal(s.w[0].u, 680);
+    assert.equal(s.w[0].o, obsMember);
+    assert.equal(s.w[0].t, 1_000_000);
+    assert.deepEqual(s.w[0].m, { 'user-a': [700_000, 1.4], 'user-b': [300_000, 0.6] });
+
+    // /api/public/monthly-share?account=<parentAcct> includes both user-a (700k) and user-b (300k) under parent name
+    const parentShare = await (await request(`/api/public/monthly-share?account=${parentAcct}&month=2026-12`)).json();
+    assert.equal(parentShare.scope.id, parentAcct);
+    assert.equal(parentShare.scope.name, 'wt***33@gmail.com');
+    assert.equal(parentShare.totalTokens, 1_000_000);
+    assert.equal(parentShare.members.length, 2);
+    assert.equal(parentShare.members[0].id, 'user-a');
+    assert.equal(parentShare.members[0].tokens, 700_000);
+    assert.equal(parentShare.members[1].id, 'user-b');
+    assert.equal(parentShare.members[1].tokens, 300_000);
+
+    // Legacy bookmark ?account=<memberAcct> gracefully resolves to parentAcct
+    const legacyShare = await (await request(`/api/public/monthly-share?account=${memberAcct}&month=2026-12`)).json();
+    assert.equal(legacyShare.scope.id, parentAcct);
+    assert.equal(legacyShare.totalTokens, 1_000_000);
+  }
+});
