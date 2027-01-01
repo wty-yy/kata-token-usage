@@ -132,8 +132,8 @@ const ZH = {
   "AGY account": "AGY 账号",
   "Codex account": "Codex 账号",
   "AGY account activity for the selected range.": "按脱敏 AGY 账号查看所选范围内的使用趋势。",
-  "Monthly share": "月度占比",
-  "Compare monthly usage and cost share across family groups, shared accounts (AGY / Codex), or selected users.": "按家庭组、共享账号（AGY / Codex）或指定成员对比月度用量与费用占比。",
+  "Subscription usage": "订阅使用情况",
+  "Compare usage and cost share across family groups, shared accounts (AGY / Codex), or selected users.": "按家庭组、共享账号（AGY / Codex）或指定成员对比订阅用量与费用占比。",
   "Scope": "统计范围",
   "Month": "月份",
   "Copy summary": "复制账单",
@@ -160,7 +160,7 @@ const ZH = {
   "Shared Codex": "共享 Codex",
   "Shared accounts": "共享账号",
   "Preset group": "预设分组",
-  "No usage recorded for this selection and month.": "所选范围在该月份暂无用量记录。",
+  "No usage recorded for this selection and range.": "所选范围在该时间段暂无用量记录。",
   "Daily trend": "每日趋势",
   "Cumulative": "累计",
   "Share breakdown": "占比分布",
@@ -170,14 +170,14 @@ const ZH = {
   "All members hidden": "已隐藏全部成员",
   "Cumulative total": "累计总量",
   "Daily total": "当日总量",
-  "No daily data for this month.": "该月份暂无每日明细数据。",
+  "No daily data for this range.": "所选时间范围暂无每日明细数据。",
   "Monthly tokens": "月度 Token",
-  "Shared AGY monthly stats": "共享 AGY 账号月度统计",
-  "Shared Codex monthly stats": "共享 Codex 账号月度统计",
-  "Shared account monthly stats": "共享账号月度统计",
-  "Preset group monthly stats": "预设分组月度统计",
-  "Custom members monthly stats": "自定义成员月度统计",
-  "All members monthly stats": "全部成员月度统计",
+  "Shared AGY subscription stats": "共享 AGY 账号统计",
+  "Shared Codex subscription stats": "共享 Codex 账号统计",
+  "Shared account subscription stats": "共享账号统计",
+  "Preset group stats": "预设分组统计",
+  "Custom members stats": "自定义成员统计",
+  "All members stats": "全部成员统计",
   "member": "位成员",
   "members": "位成员",
   "Remaining": "剩余",
@@ -195,7 +195,7 @@ const ZH = {
   "cycles": "个周期",
   "Clear selection": "取消选中",
   "Reset at": "重置",
-  "Click to view Monthly Share": "点击查看月度占比与重置周期",
+  "Click to view Subscription usage": "点击查看订阅使用情况与重置周期",
   "Click to overlay 7d reset cycles on Usage chart": "点击在用量趋势图叠加 7d 重置区间",
   "More active accounts": "其他活跃账号",
   "Outdated": "待更新",
@@ -204,8 +204,10 @@ const ZH = {
   "Up to date": "最新",
   "All month": "全月",
   "Show full month": "显示全月",
+  "Show full range": "显示全部",
   "No usage in this cycle": "该周期暂无用量",
   "Reset to full month": "恢复整月占比",
+  "Reset to full range": "恢复完整范围占比",
   "Invert": "反选",
   "Observed": "观测于",
   "Mid-cycle reset": "中途重置于",
@@ -523,6 +525,7 @@ const PREFS_KEY = 'token-usage-ui-prefs-v1';
 const MAX_HIDDEN_SERIES_KEYS = 24;
 const VALID_TABS = ['usage', 'models', 'share'];
 const VALID_PERIODS = ['lifetime', '30d', '7d', 'month', 'last-month'];
+const VALID_SHARE_RANGES = ['lifetime', '30d', '7d', 'month', 'last-month'];
 const VALID_HEAT_VIEWS = ['2d', '3d'];
 const VALID_METRICS = ['tokens', 'cost'];
 const VALID_CHART_GROUPS = ['model', 'device', 'client', 'account'];
@@ -582,6 +585,8 @@ const rawQueryShareScope = (query.get('shareScope') || '').trim();
 const hasQueryShareScope = Boolean(rawQueryShareScope);
 const rawQueryMonth = (query.get('month') || '').trim();
 const hasQueryMonth = /^\d{4}-\d{2}$/.test(rawQueryMonth);
+const rawQueryShareRange = (query.get('shareRange') || query.get('sharePeriod') || '').trim();
+const hasQueryShareRange = VALID_SHARE_RANGES.includes(rawQueryShareRange);
 const rawQueryClients = (query.get('clients') || '').trim();
 const hasQueryClients = Boolean(rawQueryClients);
 const initialShareUsers = (query.get('users') || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -640,9 +645,10 @@ const initialShareScope = hasQueryShareScope
     : isStaleQuotaAcctFallback
       ? 'account:' + rawQueryQAcct
       : (typeof prefs?.shareScope === 'string' ? prefs.shareScope : '');
-const initialShareMonth = hasQueryMonth
-  ? rawQueryMonth
-  : (typeof prefs?.shareMonth === 'string' && /^\d{4}-\d{2}$/.test(prefs.shareMonth) ? prefs.shareMonth : '');
+const initialShareMonth = hasQueryMonth ? rawQueryMonth : '';
+const initialShareRange = hasQueryMonth
+  ? 'custom-month'
+  : (hasQueryShareRange ? rawQueryShareRange : '30d');
 const initialShareClient = hasQueryClients
   ? rawQueryClients
   : (typeof prefs?.shareClient === 'string' && prefs.shareClient ? prefs.shareClient : 'all');
@@ -697,6 +703,7 @@ const state = {
   usageActiveBands: [],
   usageActiveBandSeries: null,
   shareScope: initialShareScope,
+  shareRange: initialShareRange,
   shareMonth: initialShareMonth,
   shareClient: initialShareClient,
   shareSelectedUsers: initialShareUsersSet,
@@ -767,7 +774,6 @@ function savePrefs() {
     modelSort: state.modelSort,
     modelOrder: state.modelOrder,
     shareScope: state.shareScope,
-    shareMonth: state.shareMonth,
     shareClient: state.shareClient,
     shareSelectedUsers: [...state.shareSelectedUsers],
     shareUsersSaved: state.shareUsersSaved,
@@ -797,6 +803,7 @@ function buildHistoryState() {
     overviewChartGroup: state.overviewChartGroup,
     provider: state.provider,
     shareScope: state.shareScope,
+    shareRange: state.shareRange,
     shareMonth: state.shareMonth,
     shareClient: state.shareClient,
     shareSelectedUsers: [...state.shareSelectedUsers].sort(),
@@ -816,6 +823,7 @@ function sameHistoryState(a, b) {
     || a.overviewChartGroup !== b.overviewChartGroup
     || a.provider !== b.provider
     || a.shareScope !== b.shareScope
+    || a.shareRange !== b.shareRange
     || a.shareMonth !== b.shareMonth
     || a.shareClient !== b.shareClient
     || Boolean(a.shareUsersSaved) !== Boolean(b.shareUsersSaved)
@@ -840,6 +848,7 @@ function restoreStateFromUrlParams(searchStr) {
   const qGroup = (params.get('group') || '').trim();
   const qScope = (params.get('shareScope') || '').trim();
   const qMonth = (params.get('month') || '').trim();
+  const qShareRange = (params.get('shareRange') || params.get('sharePeriod') || '').trim();
   const qClients = (params.get('clients') || '').trim();
   const qUsers = (params.get('users') || '').split(',').map((s) => s.trim()).filter(Boolean);
 
@@ -852,6 +861,9 @@ function restoreStateFromUrlParams(searchStr) {
   const overviewChartGroup = (user === 'all' && VALID_OVERVIEW_CHART_GROUPS.includes(qGroup)) ? qGroup : 'user';
   const shareScope = qScope || (qUsers.length > 0 ? 'custom' : '');
   const shareMonth = /^\d{4}-\d{2}$/.test(qMonth) ? qMonth : '';
+  const shareRange = shareMonth
+    ? 'custom-month'
+    : (VALID_SHARE_RANGES.includes(qShareRange) ? qShareRange : '30d');
   const shareClient = qClients || 'all';
   return {
     user,
@@ -862,11 +874,16 @@ function restoreStateFromUrlParams(searchStr) {
     overviewChartGroup,
     provider: 'all',
     shareScope,
+    shareRange,
     shareMonth,
     shareClient,
     shareSelectedUsers: qUsers,
     shareUsersSaved: qUsers.length > 0
   };
+}
+
+function isShareMonthRange(range = state.shareRange) {
+  return range === 'month' || range === 'last-month' || range === 'custom-month';
 }
 
 function syncUrl({ push = false } = {}) {
@@ -885,12 +902,24 @@ function syncUrl({ push = false } = {}) {
   if (isShareMode) {
     url.searchParams.delete('period');
     url.searchParams.delete('group');
+    url.searchParams.delete('sharePeriod');
 
     if (state.shareScope) url.searchParams.set('shareScope', state.shareScope);
     else url.searchParams.delete('shareScope');
 
-    if (state.shareMonth) url.searchParams.set('month', state.shareMonth);
-    else url.searchParams.delete('month');
+    if (isShareMonthRange(state.shareRange) && state.shareMonth) {
+      url.searchParams.set('month', state.shareMonth);
+      url.searchParams.delete('shareRange');
+    } else if (state.shareRange === 'lifetime' || state.shareRange === '7d') {
+      url.searchParams.set('shareRange', state.shareRange);
+      url.searchParams.delete('month');
+    } else if ((state.shareRange === 'month' || state.shareRange === 'last-month') && !state.shareMonth) {
+      url.searchParams.set('shareRange', state.shareRange);
+      url.searchParams.delete('month');
+    } else {
+      url.searchParams.delete('shareRange');
+      url.searchParams.delete('month');
+    }
 
     const isAcctMode = state.shareScope.startsWith('account:')
       || (state.shareScope.startsWith('group:') && (state.data?.groups || []).find((g) => g.id === state.shareScope.slice(6))?.mode === 'accounts');
@@ -908,6 +937,8 @@ function syncUrl({ push = false } = {}) {
   } else {
     url.searchParams.delete('shareScope');
     url.searchParams.delete('month');
+    url.searchParams.delete('shareRange');
+    url.searchParams.delete('sharePeriod');
     url.searchParams.delete('clients');
     url.searchParams.delete('users');
 
@@ -1833,37 +1864,42 @@ function applyShareProfile(report) {
   if (!report || state.tab !== 'share' || state.user !== 'all') return;
   $('profile-name').textContent = report.scopeLabel;
   $('profile-avatar').textContent = Array.from(String(report.scopeLabel || 'S').trim())[0]?.toUpperCase() || 'S';
-  if ($('profile-badge')) $('profile-badge').textContent = report.badge || t('Monthly share');
+  if ($('profile-badge')) $('profile-badge').textContent = report.badge || t('Subscription usage');
   setPlanBadgeEl($('profile-plan-badge'), report.planBadge || report.planTag);
   const baseSubtitle = report.mode === 'accounts'
     ? t(report.provider === 'codex'
-      ? 'Shared Codex monthly stats'
+      ? 'Shared Codex subscription stats'
       : report.provider === 'antigravity'
-        ? 'Shared AGY monthly stats'
-        : 'Shared account monthly stats')
+        ? 'Shared AGY subscription stats'
+        : 'Shared account subscription stats')
     : state.shareScope.startsWith('group:')
-      ? t('Preset group monthly stats')
+      ? t('Preset group stats')
       : state.shareScope === 'custom'
-        ? t('Custom members monthly stats')
-        : t('All members monthly stats');
+        ? t('Custom members stats')
+        : t('All members stats');
   const toolSuffix = report.mode !== 'accounts' && state.shareClient && state.shareClient !== 'all'
     ? ' · ' + (state.shareClient === 'agy_gemini' ? 'AGY + Gemini' : (LABELS[state.shareClient] || state.shareClient))
     : '';
-  $('profile-handle').textContent = `${report.month} · ${baseSubtitle}${toolSuffix}`;
+  const rangeLabel = report.rangeLabel || report.month || '';
+  $('profile-handle').textContent = `${rangeLabel} · ${baseSubtitle}${toolSuffix}`;
   $('profile-meta').textContent = `${report.memberCount} ${t(report.memberCount === 1 ? 'member' : 'members')} · ${report.deviceCount} ${t(report.deviceCount === 1 ? 'device' : 'devices')}`;
   if ($('profile-stats')) $('profile-stats').classList.add('is-share-mode');
   if ($('profile-upload-cell')) $('profile-upload-cell').hidden = true;
   if ($('profile-device-cell')) $('profile-device-cell').hidden = true;
-  if ($('summary-tokens-label')) $('summary-tokens-label').textContent = t('Monthly tokens');
+  if ($('summary-tokens-label')) {
+    $('summary-tokens-label').textContent = report.rangeKind === 'lifetime'
+      ? t('All-time tokens')
+      : (report.isMonthRange ? t('Monthly tokens') : t('Range total tokens'));
+  }
   if ($('summary-cost-label')) $('summary-cost-label').textContent = t('Estimated cost');
-  if ($('summary-days-label')) $('summary-days-label').innerHTML = `<span>${esc(t('Active days'))}</span> <small>(${esc(report.month)})</small>`;
+  if ($('summary-days-label')) $('summary-days-label').innerHTML = `<span>${esc(t('Active days'))}</span> <small>(${esc(rangeLabel)})</small>`;
   if ($('summary-devices-label')) $('summary-devices-label').textContent = t('Devices');
   animateNumber('summary-tokens', report.totalTokens, compact, { key: 'tokens' });
   $('summary-tokens').title = exact(report.totalTokens);
   animateNumber('summary-cost', report.totalCostUsd, money, { key: 'cost' });
   animateNumber('summary-days', report.activeDays, (v) => String(Math.round(v)), { key: 'days' });
   animateNumber('summary-devices', report.deviceCount, (v) => String(Math.round(v)), { key: 'devices' });
-  document.title = `${report.scopeLabel} · ${report.month} · Token Usage`;
+  document.title = `${report.scopeLabel} · ${rangeLabel} · Token Usage`;
   renderProfileQuotaRow();
 }
 
@@ -2777,16 +2813,31 @@ function renderChart({ animate = true } = {}) {
     });
   }
   for (let i = 0; i < 5; i++) { const y = top + (bottom - top) * i / 4, value = maximum * (1 - i / 4); svg += `<line x1="${left}" y1="${y}" x2="${right}" y2="${y}" class="chart-grid"/><text x="${left - 8}" y="${y + 4}" text-anchor="end" class="chart-axis-label">${state.metric === 'tokens' ? compact(value) : money(value)}</text>`; }
-  const stacked = rows.map(() => 0), x = (index) => left + index / Math.max(1, rows.length - 1) * (right - left), y = (value) => bottom - value / maximum * (bottom - top);
+  const n = rows.length;
+  const stacked = rows.map(() => 0), x = (index) => n <= 1 ? left + (right - left) / 2 : left + index / (n - 1) * (right - left), y = (value) => bottom - value / maximum * (bottom - top);
   let series = '', curves = '';
-  for (const label of visibleOrder) {
-    const lower = stackedView ? stacked.slice() : rows.map(() => 0); rows.forEach((row, index) => { stacked[index] = (stackedView ? stacked[index] : 0) + valueAt(row, label); });
-    const upper = stacked.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join('');
-    const lowerPath = lower.map((value, index) => [x(index), y(value)]).reverse().map(([px, py]) => `L${px.toFixed(1)},${py.toFixed(1)}`).join('');
-    const seriesColor = chartColor(label);
-    series += `<path d="${upper}${lowerPath}Z" fill="${seriesColor}" fill-opacity="${stackedView ? .34 : .14}"/>`;
-    const curve = `<path d="${upper}" fill="none" stroke="${seriesColor}" stroke-width="${stackedView ? 1.25 : 2}" stroke-opacity=".92"/>`;
-    if (stackedView) series += curve; else curves += curve;
+  if (n > 0) {
+    for (const label of visibleOrder) {
+      const lower = stackedView ? stacked.slice() : rows.map(() => 0); rows.forEach((row, index) => { stacked[index] = (stackedView ? stacked[index] : 0) + valueAt(row, label); });
+      const seriesColor = chartColor(label);
+      if (n === 1) {
+        const val = valueAt(rows[0], label);
+        if (val > 0) {
+          const px = x(0).toFixed(1);
+          const pyTop = y(stacked[0]).toFixed(1);
+          const pyBottom = y(lower[0]).toFixed(1);
+          series += `<line x1="${px}" y1="${pyBottom}" x2="${px}" y2="${pyTop}" stroke="${seriesColor}" stroke-width="${stackedView ? 6 : 2}" stroke-opacity="${stackedView ? 0.5 : 0.35}"/>`;
+          const dot = `<circle cx="${px}" cy="${pyTop}" r="4" fill="${seriesColor}" stroke="var(--bg-panel)" stroke-width="1.5"/>`;
+          if (stackedView) series += dot; else curves += dot;
+        }
+      } else {
+        const upper = stacked.map((value, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join('');
+        const lowerPath = lower.map((value, index) => [x(index), y(value)]).reverse().map(([px, py]) => `L${px.toFixed(1)},${py.toFixed(1)}`).join('');
+        series += `<path d="${upper}${lowerPath}Z" fill="${seriesColor}" fill-opacity="${stackedView ? .34 : .14}"/>`;
+        const curve = `<path d="${upper}" fill="none" stroke="${seriesColor}" stroke-width="${stackedView ? 1.25 : 2}" stroke-opacity=".92"/>`;
+        if (stackedView) series += curve; else curves += curve;
+      }
+    }
   }
   svg += `<g clip-path="url(#chart-clip)">${series}${curves}</g>`;
   svg += `<line id="chart-cursor" class="chart-cursor" y1="${top}" y2="${bottom}" style="display:none"/>`;
@@ -2820,7 +2871,7 @@ function renderChart({ animate = true } = {}) {
   $('range-total-label').textContent = t(state.metric === 'tokens' ? 'Range total tokens' : 'Range total cost');
   animateNumber('range-total', visibleTotal, (v) => state.metric === 'tokens' ? compact(v) : money(v), { key: state.metric, duration: animate ? 380 : 0 });
   $('range-total').title = state.metric === 'tokens' ? exact(visibleTotal) : money(visibleTotal);
-  $('chart-start').textContent = dateLabel(rows[0].date); $('chart-end').textContent = dateLabel(rows.at(-1).date);
+  $('chart-start').textContent = n > 0 ? dateLabel(rows[0].date) : ''; $('chart-end').textContent = n > 1 ? dateLabel(rows.at(-1).date) : '';
   const providerPrefix = state.provider === 'all' ? '' : (LABELS[state.provider] || state.provider) + ' · ';
   $('chart-description').textContent = state.user === 'all'
     ? (overviewAccountMode ? providerPrefix + t('Account activity for the selected range.') : providerPrefix + t('User activity for the selected range.'))
@@ -2886,7 +2937,10 @@ function inspectChart(index, clientX = null) {
   const rect = chartRectCache || measureChartRect();
   if (!rect) return;
   lastHoveredIndex = index;
-  const position = state.chartPlot.left + index / Math.max(1, state.chartRows.length - 1) * state.chartPlot.width;
+  const n = state.chartRows.length;
+  const position = n <= 1
+    ? state.chartPlot.left + state.chartPlot.width / 2
+    : state.chartPlot.left + index / (n - 1) * state.chartPlot.width;
   const format = (value) => state.metric === 'tokens' ? compact(value) + ' Tokens' : money(value);
   const tooltip = $('chart-tooltip');
   const wasHidden = tooltip.hidden;
@@ -2954,9 +3008,11 @@ function inspectChart(index, clientX = null) {
 
 function chartIndexFromClientX(clientX) {
   const rect = chartRectCache || measureChartRect();
-  if (!rect || !state.chartRows.length) return 0;
+  const n = state.chartRows.length;
+  if (!rect || !n) return 0;
+  if (n === 1) return 0;
   const localX = (clientX - rect.left - rect.offsetX) / (rect.scale || 1);
-  return Math.max(0, Math.min(state.chartRows.length - 1, Math.round((localX - state.chartPlot.left) / state.chartPlot.width * (state.chartRows.length - 1))));
+  return Math.max(0, Math.min(n - 1, Math.round((localX - state.chartPlot.left) / state.chartPlot.width * (n - 1))));
 }
 
 function chartIndex(event) {
@@ -3115,31 +3171,147 @@ function latestActiveMonthForAccount(accountId) {
   return latest;
 }
 
-function shareScopeOptions(month) {
+function shareRangeShortLabel(range = state.shareRange, month = state.shareMonth) {
+  if (range === 'lifetime') return t('Lifetime');
+  if (range === '30d') return t('30d');
+  if (range === '7d') return t('7d');
+  return month || today().slice(0, 7);
+}
+
+function shareDonutFullRangeLabel(report) {
+  if (!report || report.isMonthRange) return t('All month');
+  if (report.rangeKind === 'lifetime') return t('Lifetime');
+  if (report.rangeKind === '7d') return t('7d');
+  return t('30d');
+}
+
+function normalizeShareRangeForToday() {
+  const curM = today().slice(0, 7);
+  const prevM = shift(curM + '-01', -1).slice(0, 7);
+  if (state.shareRange === 'month') {
+    state.shareMonth = curM;
+  } else if (state.shareRange === 'last-month') {
+    state.shareMonth = prevM;
+  } else if (state.shareRange === 'custom-month') {
+    if (!/^\d{4}-\d{2}$/.test(state.shareMonth)) {
+      state.shareRange = '30d';
+      state.shareMonth = '';
+    } else if (state.shareMonth === curM) {
+      state.shareRange = 'month';
+    } else if (state.shareMonth === prevM) {
+      state.shareRange = 'last-month';
+    }
+  } else if (VALID_SHARE_RANGES.includes(state.shareRange)) {
+    state.shareMonth = '';
+  } else {
+    state.shareRange = '30d';
+    state.shareMonth = '';
+  }
+}
+
+function dateRangeList(startDate, endDate) {
+  if (!startDate || !endDate || startDate > endDate) return [];
+  const out = [];
+  for (let d = startDate; d <= endDate; d = shift(d, 1)) out.push(d);
+  return out;
+}
+
+function activeAccountIdsForRange(range = state.shareRange, month = state.shareMonth) {
+  if (isShareMonthRange(range)) {
+    const resolvedMonth = month || (range === 'last-month' ? shift(today().slice(0, 7) + '-01', -1).slice(0, 7) : today().slice(0, 7));
+    return activeAccountIdsForMonth(resolvedMonth);
+  }
+  const active = new Set();
+  const nowDay = today();
+  const startDate = range === '7d' ? shift(nowDay, -6) : (range === '30d' ? shift(nowDay, -29) : '');
+  const endDate = nowDay;
+  let sawAnyDailyAcctData = false;
+  for (const user of state.data?.users || []) {
+    const uAcctDaily = state.data?.history?.[user.id]?.accounts?.daily;
+    if (uAcctDaily && typeof uAcctDaily === 'object') {
+      for (const [acctId, rows] of Object.entries(uAcctDaily)) {
+        if (acctId === 'unattributed') continue;
+        if (Array.isArray(rows) && rows.length > 0) sawAnyDailyAcctData = true;
+        if (active.has(acctId)) continue;
+        const hit = (rows || []).some((r) => {
+          if (typeof r?.date !== 'string' || !((r.tokens || 0) > 0)) return false;
+          if (range === 'lifetime') return true;
+          return r.date >= startDate && r.date <= endDate;
+        });
+        if (hit) active.add(acctId);
+      }
+    }
+    if (range === 'lifetime') {
+      for (const dev of user.devices || []) {
+        for (const [acctId, rows] of Object.entries(dev.accountHistory || {})) {
+          if (acctId === 'unattributed' || active.has(acctId)) continue;
+          if ((rows || []).some((r) => (r?.tokens || 0) > 0)) active.add(acctId);
+        }
+      }
+    }
+  }
+  if (!sawAnyDailyAcctData && range !== 'lifetime') {
+    const startMonth = startDate.slice(0, 7);
+    const endMonth = endDate.slice(0, 7);
+    for (const user of state.data?.users || []) {
+      for (const dev of user.devices || []) {
+        for (const [acctId, rows] of Object.entries(dev.accountHistory || {})) {
+          if (acctId === 'unattributed' || active.has(acctId)) continue;
+          if ((rows || []).some((r) => typeof r?.month === 'string' && r.month >= startMonth && r.month <= endMonth && (r.tokens || 0) > 0)) {
+            active.add(acctId);
+          }
+        }
+      }
+    }
+  }
+  return active;
+}
+
+function shareScopeOptions(rangeOrMonth, monthArg, { includeAccountId = '' } = {}) {
+  const isLegacyMonth = typeof rangeOrMonth === 'string' && /^\d{4}-\d{2}$/.test(rangeOrMonth);
+  const range = isLegacyMonth ? 'custom-month' : (rangeOrMonth || state.shareRange);
+  const month = isLegacyMonth ? rangeOrMonth : (monthArg ?? state.shareMonth);
   const groups = state.data?.groups || [];
   const allAccounts = (state.data?.accounts || []).filter((a) => a && a.id && a.id !== 'unattributed');
-  const activeIds = month ? activeAccountIdsForMonth(month) : null;
-  const accounts = activeIds ? allAccounts.filter((a) => activeIds.has(a.id)) : allAccounts;
+  const activeIds = range ? activeAccountIdsForRange(range, month) : null;
+  const accounts = activeIds
+    ? allAccounts.filter((a) => activeIds.has(a.id) || (includeAccountId && a.id === includeAccountId))
+    : allAccounts;
   const validValues = new Set(['all', 'custom']);
   for (const g of groups) validValues.add('group:' + g.id);
   for (const a of accounts) validValues.add('account:' + a.id);
   return { groups, accounts, validValues };
 }
 
-function resolveDefaultShareScope(month, { firstInit = false } = {}) {
-  const { groups, accounts, validValues } = shareScopeOptions(month);
+function resolveDefaultShareScope(rangeOrMonth, monthOrOpts, optsArg) {
+  const isLegacyMonth = typeof rangeOrMonth === 'string' && /^\d{4}-\d{2}$/.test(rangeOrMonth);
+  const range = isLegacyMonth ? 'custom-month' : (rangeOrMonth || state.shareRange);
+  const month = isLegacyMonth ? rangeOrMonth : (typeof monthOrOpts === 'string' ? monthOrOpts : state.shareMonth);
+  const opts = (isLegacyMonth ? monthOrOpts : optsArg) || {};
+  const { firstInit = false, keepCurrentScope = false } = opts;
+
+  const explicitAcctId = state.shareScope && state.shareScope.startsWith('account:') ? state.shareScope.slice(8) : '';
+  const shouldKeepExplicitAcct = Boolean(
+    explicitAcctId
+    && explicitAcctId !== 'unattributed'
+    && (state.data?.accounts || []).some((a) => a?.id === explicitAcctId)
+    && (keepCurrentScope || (firstInit && hasQueryShareScope && state.shareScope === rawQueryShareScope))
+  );
+
+  const { groups, accounts, validValues } = shareScopeOptions(range, month, {
+    includeAccountId: shouldKeepExplicitAcct ? explicitAcctId : ''
+  });
   if (state.shareScope && validValues.has(state.shareScope)) return state.shareScope;
-  if (firstInit && hasQueryShareScope && state.shareScope === rawQueryShareScope && state.shareScope.startsWith('account:')) {
-    const reqAcctId = state.shareScope.slice(8);
-    if (reqAcctId && reqAcctId !== 'unattributed' && (state.data?.accounts || []).some((a) => a?.id === reqAcctId)) {
-      return state.shareScope;
-    }
-  }
+  if (shouldKeepExplicitAcct) return state.shareScope;
   const wasInactiveAccount = Boolean(state.shareScope && state.shareScope.startsWith('account:'));
   if (!wasInactiveAccount && groups.length > 0) return 'group:' + groups[0].id;
-  // Prefer a shared account used by more than 1 user in the selected month (or all-time if month not given)
+  // Prefer a shared account used by more than 1 user in the selected range
   const acctUsers = new Map();
-  const monthPrefix = month ? month + '-' : '';
+  const isMonth = isShareMonthRange(range);
+  const monthPrefix = isMonth && month ? month + '-' : '';
+  const nowDay = today();
+  const startDate = range === '7d' ? shift(nowDay, -6) : (range === '30d' ? shift(nowDay, -29) : '');
+  const endDate = nowDay;
   const markAcctUser = (acctId, userId) => {
     if (!acctId || acctId === 'unattributed') return;
     let users = acctUsers.get(acctId);
@@ -3150,15 +3322,17 @@ function resolveDefaultShareScope(month, { firstInit = false } = {}) {
     users.add(userId);
   };
   for (const user of state.data?.users || []) {
-    for (const dev of user.devices || []) {
-      for (const [acctId, rows] of Object.entries(dev.accountHistory || {})) {
-        if (acctId === 'unattributed') continue;
-        if (month) {
-          if ((rows || []).some((r) => r.month === month && (r.tokens || 0) > 0)) {
+    if (isMonth || range === 'lifetime') {
+      for (const dev of user.devices || []) {
+        for (const [acctId, rows] of Object.entries(dev.accountHistory || {})) {
+          if (acctId === 'unattributed') continue;
+          if (isMonth && month) {
+            if ((rows || []).some((r) => r.month === month && (r.tokens || 0) > 0)) {
+              markAcctUser(acctId, user.id);
+            }
+          } else if ((rows || []).some((r) => (r.tokens || 0) > 0)) {
             markAcctUser(acctId, user.id);
           }
-        } else if ((rows || []).some((r) => (r.tokens || 0) > 0)) {
-          markAcctUser(acctId, user.id);
         }
       }
     }
@@ -3166,13 +3340,13 @@ function resolveDefaultShareScope(month, { firstInit = false } = {}) {
     if (uAcctDaily && typeof uAcctDaily === 'object') {
       for (const [acctId, rows] of Object.entries(uAcctDaily)) {
         if (acctId === 'unattributed' || acctUsers.get(acctId)?.has(user.id)) continue;
-        if (month) {
-          if ((rows || []).some((r) => typeof r?.date === 'string' && r.date.startsWith(monthPrefix) && (r.tokens || 0) > 0)) {
-            markAcctUser(acctId, user.id);
-          }
-        } else if ((rows || []).some((r) => (r.tokens || 0) > 0)) {
-          markAcctUser(acctId, user.id);
-        }
+        const hit = (rows || []).some((r) => {
+          if (typeof r?.date !== 'string' || !((r.tokens || 0) > 0)) return false;
+          if (isMonth && month) return r.date.startsWith(monthPrefix);
+          if (range === 'lifetime') return true;
+          return r.date >= startDate && r.date <= endDate;
+        });
+        if (hit) markAcctUser(acctId, user.id);
       }
     }
   }
@@ -3203,7 +3377,34 @@ function monthDates(month, maxObservedDate = '') {
   return dates;
 }
 
-function computeMonthlyShareReport(scope, month, clientFilter) {
+function computeMonthlyShareReport(scope, monthOrOpts, clientFilter) {
+  const nowDay = today();
+  let rangeKind = 'custom-month';
+  let month = '';
+  if (typeof monthOrOpts === 'string') {
+    month = monthOrOpts;
+    const curM = nowDay.slice(0, 7);
+    const prevM = shift(curM + '-01', -1).slice(0, 7);
+    rangeKind = month === curM ? 'month' : (month === prevM ? 'last-month' : 'custom-month');
+  } else if (monthOrOpts && typeof monthOrOpts === 'object') {
+    rangeKind = monthOrOpts.range || '30d';
+    month = monthOrOpts.month || '';
+    if (rangeKind === 'month' && !month) month = nowDay.slice(0, 7);
+    else if (rangeKind === 'last-month' && !month) month = shift(nowDay.slice(0, 7) + '-01', -1).slice(0, 7);
+  } else {
+    rangeKind = '30d';
+  }
+  const isMonthRange = isShareMonthRange(rangeKind);
+  const windowStart = rangeKind === '7d' ? shift(nowDay, -6) : (rangeKind === '30d' ? shift(nowDay, -29) : '');
+  const windowEnd = nowDay;
+  const monthPrefix = isMonthRange && month ? month + '-' : '';
+  const dateInWindow = (dateStr) => {
+    if (typeof dateStr !== 'string' || dateStr.length < 10) return false;
+    if (isMonthRange) return Boolean(monthPrefix) && dateStr.startsWith(monthPrefix);
+    if (rangeKind === 'lifetime') return true;
+    return dateStr >= windowStart && dateStr <= windowEnd;
+  };
+
   const groups = state.data?.groups || [];
   let mode = 'users';
   let scopeLabel = t('All members');
@@ -3254,11 +3455,12 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
   const membersRaw = [];
   let deviceCount = 0;
   const dailyByDate = new Map();
+  let minObservedDate = '';
   let maxObservedDate = '';
-  const monthPrefix = month + '-';
 
   const addDaily = (date, uid, tok, cost) => {
     if (!(tok > 0 || cost > 0)) return;
+    if (!minObservedDate || date < minObservedDate) minObservedDate = date;
     if (date > maxObservedDate) maxObservedDate = date;
     let bucket = dailyByDate.get(date);
     if (!bucket) {
@@ -3273,6 +3475,8 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
 
   if (mode === 'accounts') {
     const acctSet = new Set(accountIds);
+    const overlapStartMonth = windowStart ? windowStart.slice(0, 7) : '';
+    const overlapEndMonth = windowEnd ? windowEnd.slice(0, 7) : '';
     for (const user of state.data.users || []) {
       const entry = {
         id: user.id, name: user.name, color: userColor(user.id),
@@ -3281,44 +3485,136 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
         models: Object.create(null), breakdown: []
       };
       const matchedDevs = new Set();
-      for (const dev of user.devices || []) {
-        const acctHist = dev.accountHistory || {};
-        for (const acctId of acctSet) {
-          const row = (acctHist[acctId] || []).find((r) => r.month === month);
-          if (!row || !row.tokens) continue;
-          matchedDevs.add(dev.id);
-          entry.tokens += row.tokens || 0;
-          entry.costUsd += row.cost || 0;
-          entry.messages += row.messages || 0;
-          entry.cacheReadTokens += row.cacheReadTokens || 0;
-          entry.cacheWriteTokens += row.cacheWriteTokens || 0;
-          entry.outputTokens += row.outputTokens || 0;
-          entry.unclassifiedTokens += row.unclassifiedTokens || 0;
-          for (const [m, stats] of Object.entries(row.perModel || {})) {
-            entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
-          }
-          const label = acctSet.size > 1 ? `${dev.name} · ${accountById.get(acctId)?.alias || acctId}` : dev.name;
-          entry.breakdown.push({ name: label, tokens: row.tokens || 0, costUsd: row.cost || 0 });
-        }
-      }
       const uAcctDaily = state.data.history?.[user.id]?.accounts?.daily;
-      if (uAcctDaily) {
-        for (const acctId of acctSet) {
-          for (const dRow of uAcctDaily[acctId] || []) {
-            if (typeof dRow?.date === 'string' && dRow.date.startsWith(monthPrefix)) {
+
+      if (isMonthRange) {
+        for (const dev of user.devices || []) {
+          const acctHist = dev.accountHistory || {};
+          for (const acctId of acctSet) {
+            const row = (acctHist[acctId] || []).find((r) => r.month === month);
+            if (!row || !row.tokens) continue;
+            matchedDevs.add(dev.id);
+            entry.tokens += row.tokens || 0;
+            entry.costUsd += row.cost || 0;
+            entry.messages += row.messages || 0;
+            entry.cacheReadTokens += row.cacheReadTokens || 0;
+            entry.cacheWriteTokens += row.cacheWriteTokens || 0;
+            entry.outputTokens += row.outputTokens || 0;
+            entry.unclassifiedTokens += row.unclassifiedTokens || 0;
+            for (const [m, stats] of Object.entries(row.perModel || {})) {
+              entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+            }
+            const label = acctSet.size > 1 ? `${dev.name} · ${accountById.get(acctId)?.alias || acctId}` : dev.name;
+            entry.breakdown.push({ name: label, tokens: row.tokens || 0, costUsd: row.cost || 0 });
+          }
+        }
+        let dailyFallbackTokens = 0;
+        if (uAcctDaily) {
+          for (const acctId of acctSet) {
+            for (const dRow of uAcctDaily[acctId] || []) {
+              if (!dateInWindow(dRow?.date)) continue;
               addDaily(dRow.date, user.id, dRow.tokens || 0, dRow.cost || 0);
+              if (entry.tokens === 0 && (dRow.tokens || 0) > 0) {
+                dailyFallbackTokens += dRow.tokens || 0;
+              }
+            }
+          }
+          if (entry.tokens === 0 && dailyFallbackTokens > 0) {
+            for (const acctId of acctSet) {
+              for (const dRow of uAcctDaily[acctId] || []) {
+                if (!dateInWindow(dRow?.date)) continue;
+                entry.tokens += dRow.tokens || 0;
+                entry.costUsd += dRow.cost || 0;
+                entry.messages += dRow.messages || 0;
+                entry.cacheReadTokens += dRow.cacheReadTokens || 0;
+                entry.cacheWriteTokens += dRow.cacheWriteTokens || 0;
+                entry.outputTokens += dRow.outputTokens || 0;
+                entry.unclassifiedTokens += dRow.unclassifiedTokens || 0;
+                for (const [m, stats] of Object.entries(dRow.perModel || {})) {
+                  entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+                }
+              }
             }
           }
         }
+      } else {
+        let hadDailyForUser = false;
+        if (uAcctDaily) {
+          for (const acctId of acctSet) {
+            for (const dRow of uAcctDaily[acctId] || []) {
+              if (!dateInWindow(dRow?.date)) continue;
+              const tok = dRow.tokens || 0;
+              const cost = dRow.cost || 0;
+              if (!(tok > 0 || cost > 0)) continue;
+              hadDailyForUser = true;
+              entry.tokens += tok;
+              entry.costUsd += cost;
+              entry.messages += dRow.messages || 0;
+              entry.cacheReadTokens += dRow.cacheReadTokens || 0;
+              entry.cacheWriteTokens += dRow.cacheWriteTokens || 0;
+              entry.outputTokens += dRow.outputTokens || 0;
+              entry.unclassifiedTokens += dRow.unclassifiedTokens || 0;
+              for (const [m, stats] of Object.entries(dRow.perModel || {})) {
+                entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+              }
+              addDaily(dRow.date, user.id, tok, cost);
+            }
+          }
+        }
+        const matchedDevObjs = [];
+        for (const dev of user.devices || []) {
+          const acctHist = dev.accountHistory || {};
+          for (const acctId of acctSet) {
+            const rows = acctHist[acctId] || [];
+            if (rangeKind === 'lifetime') {
+              let dTok = 0, dCost = 0;
+              for (const row of rows) {
+                if (!(row?.tokens > 0)) continue;
+                dTok += row.tokens || 0;
+                dCost += row.cost || 0;
+                if (!hadDailyForUser) {
+                  entry.tokens += row.tokens || 0;
+                  entry.costUsd += row.cost || 0;
+                  entry.messages += row.messages || 0;
+                  entry.cacheReadTokens += row.cacheReadTokens || 0;
+                  entry.cacheWriteTokens += row.cacheWriteTokens || 0;
+                  entry.outputTokens += row.outputTokens || 0;
+                  entry.unclassifiedTokens += row.unclassifiedTokens || 0;
+                  for (const [m, stats] of Object.entries(row.perModel || {})) {
+                    entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+                  }
+                }
+              }
+              if (dTok > 0) {
+                matchedDevs.add(dev.id);
+                const label = acctSet.size > 1 ? `${dev.name} · ${accountById.get(acctId)?.alias || acctId}` : dev.name;
+                entry.breakdown.push({ name: label, tokens: dTok, costUsd: dCost });
+              }
+            } else {
+              const overlapHit = rows.some((r) => typeof r?.month === 'string' && r.month >= overlapStartMonth && r.month <= overlapEndMonth && (r.tokens || 0) > 0);
+              if (overlapHit && !matchedDevs.has(dev.id)) {
+                matchedDevs.add(dev.id);
+                matchedDevObjs.push(dev);
+              }
+            }
+          }
+        }
+        if (rangeKind !== 'lifetime' && matchedDevObjs.length === 1 && acctSet.size === 1 && entry.tokens > 0) {
+          entry.breakdown.push({ name: matchedDevObjs[0].name, tokens: entry.tokens, costUsd: entry.costUsd });
+        }
       }
+
       if (entry.tokens > 0) {
-        deviceCount += matchedDevs.size;
+        deviceCount += matchedDevs.size > 0 ? matchedDevs.size : (user.devices?.length ? 1 : 0);
         membersRaw.push(entry);
       }
     }
   } else {
     const userSet = userIds ? new Set(userIds) : null;
     const clientSet = clients && clients.length > 0 ? new Set(clients) : null;
+    const singleClientProv = clientSet && clientSet.size === 1
+      ? ([...clientSet][0] === 'antigravity' || [...clientSet][0] === 'codex' ? [...clientSet][0] : '')
+      : '';
     for (const user of state.data.users || []) {
       if (userSet && !userSet.has(user.id)) continue;
       const entry = {
@@ -3329,63 +3625,152 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
       };
       const devs = user.devices || [];
       deviceCount += devs.length;
-      for (const dev of devs) {
-        const row = (dev.history?.monthly || []).find((r) => r.month === month);
-        let dTokens = 0, dCost = 0, dCr = 0, dCw = 0, dOut = 0, dUncl = 0;
-        if (row) {
-          if (!clientSet) {
-            dTokens = row.tokens || 0;
-            dCost = row.cost || 0;
-            dCr = row.cacheReadTokens || 0;
-            dCw = row.cacheWriteTokens || 0;
-            dOut = row.outputTokens || 0;
-            dUncl = row.unclassifiedTokens ?? 0;
-            entry.messages += row.messages || 0;
-            for (const [m, stats] of Object.entries(row.perModel || {})) {
-              entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
-            }
-          } else {
-            const matchedClientKeys = [];
-            for (const [c, stats] of Object.entries(row.perClient || {})) {
-              if (!clientSet.has(c.toLowerCase())) continue;
-              if ((stats?.tokens || 0) > 0) matchedClientKeys.push(c.toLowerCase());
-              dTokens += stats?.tokens || 0;
-              dCost += stats?.cost || 0;
-              dCr += stats?.cacheReadTokens || 0;
-              dCw += stats?.cacheWriteTokens || 0;
-              dOut += stats?.outputTokens || 0;
-              dUncl += stats?.unclassifiedTokens ?? 0;
-            }
-            let populatedModelsFromAcct = false;
-            if (matchedClientKeys.length === 1 && (matchedClientKeys[0] === 'antigravity' || matchedClientKeys[0] === 'codex') && dev.accountHistory) {
-              const wantProv = matchedClientKeys[0];
-              for (const [acctId, rows] of Object.entries(dev.accountHistory)) {
-                if (accountProvider(acctId) !== wantProv) continue;
-                const aRow = (rows || []).find((r) => r.month === month);
-                if (!aRow) continue;
-                for (const [m, stats] of Object.entries(aRow.perModel || {})) {
+
+      if (isMonthRange) {
+        for (const dev of devs) {
+          const row = (dev.history?.monthly || []).find((r) => r.month === month);
+          let dTokens = 0, dCost = 0, dCr = 0, dCw = 0, dOut = 0, dUncl = 0;
+          if (row) {
+            if (!clientSet) {
+              dTokens = row.tokens || 0;
+              dCost = row.cost || 0;
+              dCr = row.cacheReadTokens || 0;
+              dCw = row.cacheWriteTokens || 0;
+              dOut = row.outputTokens || 0;
+              dUncl = row.unclassifiedTokens ?? 0;
+              entry.messages += row.messages || 0;
+              for (const [m, stats] of Object.entries(row.perModel || {})) {
+                entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+              }
+            } else {
+              const matchedClientKeys = [];
+              for (const [c, stats] of Object.entries(row.perClient || {})) {
+                if (!clientSet.has(c.toLowerCase())) continue;
+                if ((stats?.tokens || 0) > 0) matchedClientKeys.push(c.toLowerCase());
+                dTokens += stats?.tokens || 0;
+                dCost += stats?.cost || 0;
+                dCr += stats?.cacheReadTokens || 0;
+                dCw += stats?.cacheWriteTokens || 0;
+                dOut += stats?.outputTokens || 0;
+                dUncl += stats?.unclassifiedTokens ?? 0;
+              }
+              let populatedModelsFromAcct = false;
+              if (matchedClientKeys.length === 1 && (matchedClientKeys[0] === 'antigravity' || matchedClientKeys[0] === 'codex') && dev.accountHistory) {
+                const wantProv = matchedClientKeys[0];
+                for (const [acctId, rows] of Object.entries(dev.accountHistory)) {
+                  if (accountProvider(acctId) !== wantProv) continue;
+                  const aRow = (rows || []).find((r) => r.month === month);
+                  if (!aRow) continue;
+                  for (const [m, stats] of Object.entries(aRow.perModel || {})) {
+                    entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+                    populatedModelsFromAcct = true;
+                  }
+                }
+              }
+              if (!populatedModelsFromAcct && dTokens > 0 && row.tokens > 0 && dTokens >= row.tokens * 0.99) {
+                for (const [m, stats] of Object.entries(row.perModel || {})) {
                   entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
-                  populatedModelsFromAcct = true;
                 }
               }
             }
-            if (!populatedModelsFromAcct && dTokens > 0 && row.tokens > 0 && dTokens >= row.tokens * 0.99) {
-              for (const [m, stats] of Object.entries(row.perModel || {})) {
+          }
+          entry.tokens += dTokens;
+          entry.costUsd += dCost;
+          entry.cacheReadTokens += dCr;
+          entry.cacheWriteTokens += dCw;
+          entry.outputTokens += dOut;
+          entry.unclassifiedTokens += dUncl;
+          if (dTokens > 0) entry.breakdown.push({ name: dev.name, tokens: dTokens, costUsd: dCost });
+        }
+      } else {
+        let populatedModelsFromAcct = false;
+        if (singleClientProv && state.data.history?.[user.id]?.accounts?.daily) {
+          for (const [acctId, rows] of Object.entries(state.data.history[user.id].accounts.daily)) {
+            if (acctId === 'unattributed' || accountProvider(acctId) !== singleClientProv) continue;
+            for (const aRow of rows || []) {
+              if (!dateInWindow(aRow?.date)) continue;
+              for (const [m, stats] of Object.entries(aRow.perModel || {})) {
                 entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+                populatedModelsFromAcct = true;
               }
             }
           }
         }
-        entry.tokens += dTokens;
-        entry.costUsd += dCost;
-        entry.cacheReadTokens += dCr;
-        entry.cacheWriteTokens += dCw;
-        entry.outputTokens += dOut;
-        entry.unclassifiedTokens += dUncl;
-        if (dTokens > 0) entry.breakdown.push({ name: dev.name, tokens: dTokens, costUsd: dCost });
+        let sawDevDaily = false;
+        for (const dev of devs) {
+          let dTokens = 0, dCost = 0, dCr = 0, dCw = 0, dOut = 0, dUncl = 0;
+          for (const row of dev.history?.daily || []) {
+            if (!dateInWindow(row?.date)) continue;
+            sawDevDaily = true;
+            if (!clientSet) {
+              dTokens += row.tokens || 0;
+              dCost += row.cost || 0;
+              dCr += row.cacheReadTokens || 0;
+              dCw += row.cacheWriteTokens || 0;
+              dOut += row.outputTokens || 0;
+              dUncl += row.unclassifiedTokens ?? 0;
+              entry.messages += row.messages || 0;
+              for (const [m, stats] of Object.entries(row.perModel || {})) {
+                entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+              }
+            } else {
+              let dayTok = 0;
+              for (const [c, stats] of Object.entries(row.perClient || {})) {
+                if (!clientSet.has(c.toLowerCase())) continue;
+                dayTok += stats?.tokens || 0;
+                dTokens += stats?.tokens || 0;
+                dCost += stats?.cost || 0;
+                dCr += stats?.cacheReadTokens || 0;
+                dCw += stats?.cacheWriteTokens || 0;
+                dOut += stats?.outputTokens || 0;
+                dUncl += stats?.unclassifiedTokens ?? 0;
+              }
+              if (!populatedModelsFromAcct && dayTok > 0 && row.tokens > 0 && dayTok >= row.tokens * 0.99) {
+                for (const [m, stats] of Object.entries(row.perModel || {})) {
+                  entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+                }
+              }
+            }
+          }
+          entry.tokens += dTokens;
+          entry.costUsd += dCost;
+          entry.cacheReadTokens += dCr;
+          entry.cacheWriteTokens += dCw;
+          entry.outputTokens += dOut;
+          entry.unclassifiedTokens += dUncl;
+          if (dTokens > 0) entry.breakdown.push({ name: dev.name, tokens: dTokens, costUsd: dCost });
+        }
+        if (!sawDevDaily) {
+          for (const row of state.data.history?.[user.id]?.daily || []) {
+            if (!dateInWindow(row?.date)) continue;
+            if (!clientSet) {
+              entry.tokens += row.tokens || 0;
+              entry.costUsd += row.cost || 0;
+              entry.messages += row.messages || 0;
+              entry.cacheReadTokens += row.cacheReadTokens || 0;
+              entry.cacheWriteTokens += row.cacheWriteTokens || 0;
+              entry.outputTokens += row.outputTokens || 0;
+              entry.unclassifiedTokens += row.unclassifiedTokens ?? 0;
+              for (const [m, stats] of Object.entries(row.perModel || {})) {
+                entry.models[m] = (entry.models[m] || 0) + (stats?.tokens || 0);
+              }
+            } else {
+              for (const [c, stats] of Object.entries(row.perClient || {})) {
+                if (!clientSet.has(c.toLowerCase())) continue;
+                entry.tokens += stats?.tokens || 0;
+                entry.costUsd += stats?.cost || 0;
+                entry.cacheReadTokens += stats?.cacheReadTokens || 0;
+                entry.cacheWriteTokens += stats?.cacheWriteTokens || 0;
+                entry.outputTokens += stats?.outputTokens || 0;
+                entry.unclassifiedTokens += stats?.unclassifiedTokens ?? 0;
+              }
+            }
+          }
+        }
       }
+
       for (const dRow of state.data.history?.[user.id]?.daily || []) {
-        if (typeof dRow?.date !== 'string' || !dRow.date.startsWith(monthPrefix)) continue;
+        if (!dateInWindow(dRow?.date)) continue;
         if (!clientSet) {
           addDaily(dRow.date, user.id, dRow.tokens || 0, dRow.cost || 0);
         } else {
@@ -3413,7 +3798,20 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
     breakdown: m.breakdown.sort((a, b) => b.tokens - a.tokens)
   }));
 
-  const dates = monthDates(month, maxObservedDate);
+  let dates;
+  if (isMonthRange) {
+    dates = monthDates(month, maxObservedDate);
+  } else if (rangeKind === '7d' || rangeKind === '30d') {
+    const endDate = maxObservedDate > windowEnd ? maxObservedDate : windowEnd;
+    dates = dateRangeList(windowStart, endDate);
+  } else {
+    const startDate = minObservedDate || nowDay;
+    const endDate = maxObservedDate > nowDay ? maxObservedDate : nowDay;
+    dates = dateRangeList(startDate, endDate);
+  }
+  const startDate = dates[0] || (isMonthRange ? `${month}-01` : nowDay);
+  const endDate = dates[dates.length - 1] || startDate;
+
   let activeDays = 0;
   let peakTokenDay = null;
   let peakCostDay = null;
@@ -3448,17 +3846,19 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
       if (!user) continue;
       let uTokens = 0;
       let uCost = 0;
-      for (const dev of user.devices || []) {
-        const row = (dev.accountHistory?.unattributed || []).find((r) => r.month === month);
-        if (!row) continue;
-        uTokens += row.tokens || 0;
-        uCost += row.cost || 0;
+      if (isMonthRange) {
+        for (const dev of user.devices || []) {
+          const row = (dev.accountHistory?.unattributed || []).find((r) => r.month === month);
+          if (!row) continue;
+          uTokens += row.tokens || 0;
+          uCost += row.cost || 0;
+        }
       }
       const dailyRowsUnattr = state.data.history?.[user.id]?.accounts?.daily?.unattributed || [];
       let dailyTokSum = 0;
       let dailyCostSum = 0;
       for (const dRow of dailyRowsUnattr) {
-        if (typeof dRow?.date !== 'string' || !dRow.date.startsWith(monthPrefix)) continue;
+        if (!dateInWindow(dRow?.date)) continue;
         const tok = dRow.tokens || 0;
         const cost = dRow.cost || 0;
         if (!(tok > 0 || cost > 0)) continue;
@@ -3479,7 +3879,18 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
           bucket.byUser[user.id] = { tokens: tok, cost };
         }
       }
-      if (uTokens <= 0 && dailyTokSum > 0) {
+      if (!isMonthRange) {
+        uTokens = dailyTokSum;
+        uCost = dailyCostSum;
+        if (rangeKind === 'lifetime' && uTokens <= 0) {
+          for (const dev of user.devices || []) {
+            for (const row of dev.accountHistory?.unattributed || []) {
+              uTokens += row.tokens || 0;
+              uCost += row.cost || 0;
+            }
+          }
+        }
+      } else if (uTokens <= 0 && dailyTokSum > 0) {
         uTokens = dailyTokSum;
         uCost = dailyCostSum;
       }
@@ -3500,9 +3911,14 @@ function computeMonthlyShareReport(scope, month, clientFilter) {
 
   const singleProviderForBadge = accountProviderVal && accountProviderVal !== 'mixed' ? accountProviderVal : '';
   const planBadge = planTag ? formatAgentPlanBadge(singleProviderForBadge, planTag) : '';
+  const rangeLabel = shareRangeShortLabel(rangeKind, month);
+  const rangeKey = isMonthRange ? `${rangeKind}:${month}` : `${rangeKind}:${startDate}..${endDate}`;
 
   return {
-    mode, scopeLabel, badge, provider: accountProviderVal, planTag, planBadge, month, clientFilter,
+    mode, scopeLabel, badge, provider: accountProviderVal, planTag, planBadge,
+    rangeKind, isMonthRange, rangeKey, rangeLabel, startDate, endDate,
+    month: isMonthRange ? month : '',
+    clientFilter,
     totalTokens, totalCostUsd, memberCount: members.length, deviceCount, members,
     dailyRows, elapsedDays, activeDays, dailyAvgTokens, dailyAvgCost, peakTokenDay, peakCostDay,
     unattributedSummary
@@ -3520,9 +3936,14 @@ function syncClientForGroup(scope) {
 }
 
 function syncShareSegmentedIndicators(immediate = false) {
-  for (const [attr, prop, val] of [['share-metric', 'shareMetric', state.shareMetric], ['share-curve', 'shareCurve', state.shareCurveMode]]) {
+  const activeShareRange = VALID_SHARE_RANGES.includes(state.shareRange) ? state.shareRange : '';
+  for (const [attr, prop, val] of [
+    ['share-metric', 'shareMetric', state.shareMetric],
+    ['share-curve', 'shareCurve', state.shareCurveMode],
+    ['share-range', 'shareRange', activeShareRange]
+  ]) {
     document.querySelectorAll(`[data-${attr}]`).forEach((btn) => {
-      const active = btn.dataset[prop] === val;
+      const active = Boolean(val) && btn.dataset[prop] === val;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', active);
     });
@@ -3795,7 +4216,7 @@ function renderShareDonut(report, { animate = true } = {}) {
     } else {
       donut.style.background = state.theme === 'light' ? '#e2e8f0' : '#1e293b';
     }
-    const donutKey = `${state.shareScope}|${report.month}|${state.shareClient}|${state.shareMetric}|${selBand ? selBand.cycleKey : 'month'}|${total}`;
+    const donutKey = `${state.shareScope}|${report.rangeKey || report.month}|${state.shareClient}|${state.shareMetric}|${selBand ? selBand.cycleKey : 'full'}|${total}`;
     if (animate && donutKey !== lastShareDonutKey && !reducedMotion() && total > 0) {
       if (donut.classList.contains('is-animating')) {
         donut.classList.remove('is-animating');
@@ -3824,25 +4245,29 @@ function renderShareDonut(report, { animate = true } = {}) {
       const kindTipLead = selBand.bandKind === 'refill'
         ? (state.lang === 'zh' ? t('Mid-cycle reset segment') : 'Mid-cycle reset')
         : (selBand.bandKind === 'early-reset' ? t('Early reset') : t('Reset cycle'));
+      const scopeWordZh = report.isMonthRange ? '月内' : '范围内';
+      const scopeWordEn = report.isMonthRange ? 'in month' : 'in range';
       const cycleTip = state.lang === 'zh'
-        ? `${kindTipLead} ${selBand.rangeLabel}（${clampedRange ? `月内 ${clampedRange} · ${slice.dayCount}天` : '月内 0 天'} · ${endTipPart}）`
-        : `${kindTipLead} ${selBand.rangeLabel} (${clampedRange ? `in month ${clampedRange} · ${slice.dayCount}d` : '0 days in month'} · ${endTipPart})`;
+        ? `${kindTipLead} ${selBand.rangeLabel}（${clampedRange ? `${scopeWordZh} ${clampedRange} · ${slice.dayCount}天` : `${scopeWordZh} 0 天`} · ${endTipPart}）`
+        : `${kindTipLead} ${selBand.rangeLabel} (${clampedRange ? `${scopeWordEn} ${clampedRange} · ${slice.dayCount}d` : `0 days ${scopeWordEn}`} · ${endTipPart})`;
       const pillText = selBand.isRefillSegment
         ? `${t('Reset')} ${selBand.rangeLabel}`
         : selBand.rangeLabel;
+      const resetTitle = t(report.isMonthRange ? 'Reset to full month' : 'Reset to full range');
+      const resetLabel = t(report.isMonthRange ? 'Show full month' : 'Show full range');
       metaEl.classList.add('is-cycle-active');
       metaEl.removeAttribute('title');
       metaEl.innerHTML = `<span class="share-donut-cycle-pill${selBand.isRefillSegment ? ' is-refill' : ''}" title="${esc(cycleTip)}">${esc(pillText)}</span>`
-        + `<button type="button" class="share-donut-cycle-reset" data-share-cycle="" title="${esc(t('Reset to full month'))}">${esc(t('Show full month'))}</button>`;
+        + `<button type="button" class="share-donut-cycle-reset" data-share-cycle="" title="${esc(resetTitle)}">${esc(resetLabel)}</button>`;
     } else {
       metaEl.classList.add('is-cycle-active');
       metaEl.innerHTML = `<span>${esc(t(isCost ? 'Share (cost)' : 'Share (tokens)'))}</span>`
-        + `<span class="share-donut-cycle-pill is-full-month">${esc(t('All month'))}</span>`;
+        + `<span class="share-donut-cycle-pill is-full-month">${esc(shareDonutFullRangeLabel(report))}</span>`;
       metaEl.removeAttribute('title');
     }
   }
-  if (selBand && (total <= 0 || ranked.length === 0)) {
-    $('share-donut-legend').innerHTML = `<div class="share-donut-empty">${esc(t('No usage in this cycle'))}</div>`;
+  if (total <= 0 || ranked.length === 0) {
+    $('share-donut-legend').innerHTML = `<div class="share-donut-empty">${esc(t(selBand ? 'No usage in this cycle' : 'No data yet'))}</div>`;
   } else {
     $('share-donut-legend').innerHTML = ranked.map((m) => {
       const val = isCost ? m.costUsd : m.tokens;
@@ -4010,12 +4435,12 @@ function renderShareChart({ animate = true } = {}) {
       visibleMonthCost += m.costUsd || 0;
     }
   }
-  const visibleMonthTotal = isCost ? visibleMonthCost : visibleMonthTokens;
+  const visibleRangeTotal = isCost ? visibleMonthCost : visibleMonthTokens;
   const todayStr = today();
-  const isCurrentMonth = report.month === todayStr.slice(0, 7);
+  const includesToday = Boolean(report.startDate && report.endDate && todayStr >= report.startDate && todayStr <= report.endDate);
   let visibleTodayTokens = 0;
   let visibleTodayCost = 0;
-  if (isCurrentMonth && visibleOrder.length > 0) {
+  if (includesToday && visibleOrder.length > 0) {
     const todayRow = report.dailyRows.find((r) => r.date === todayStr);
     if (todayRow) {
       for (const id of visibleOrder) {
@@ -4037,7 +4462,7 @@ function renderShareChart({ animate = true } = {}) {
   }
   const maximum = peakVal > 0 ? peakVal * 1.06 : 1;
 
-  const chartKey = `${state.shareScope}|${report.month}|${state.shareClient}|${state.shareMetric}|${state.shareCurveMode}`;
+  const chartKey = `${state.shareScope}|${report.rangeKey || report.month}|${state.shareClient}|${state.shareMetric}|${state.shareCurveMode}`;
   const shouldAnimate = animate && !reducedMotion() && chartKey !== lastShareChartKey && peakVal > 0;
   lastShareChartKey = chartKey;
 
@@ -4071,9 +4496,12 @@ function renderShareChart({ animate = true } = {}) {
     visibleOrder.forEach((id, idx) => {
       const c = memberById.get(id)?.color || userColor(id);
       if (n === 1) {
-        const px = x(0), py = y(rows[0].values[id] || 0);
-        areas += `<line x1="${px.toFixed(1)}" y1="${bottom}" x2="${px.toFixed(1)}" y2="${py.toFixed(1)}" stroke="${c}" stroke-width="2" stroke-opacity="0.35"/>`;
-        lines += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4" fill="${c}" stroke="var(--bg-panel)" stroke-width="1.5"/>`;
+        const val = rows[0].values[id] || 0;
+        if (val > 0) {
+          const px = x(0), py = y(val);
+          areas += `<line x1="${px.toFixed(1)}" y1="${bottom}" x2="${px.toFixed(1)}" y2="${py.toFixed(1)}" stroke="${c}" stroke-width="2" stroke-opacity="0.35"/>`;
+          lines += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4" fill="${c}" stroke="var(--bg-panel)" stroke-width="1.5"/>`;
+        }
       } else {
         const upper = rows.map((row, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(row.values[id] || 0).toFixed(1)}`).join('');
         areas += `<path d="${upper}L${x(n - 1).toFixed(1)},${bottom}L${x(0).toFixed(1)},${bottom}Z" fill="url(#share-grad-${idx})"/>`;
@@ -4105,37 +4533,38 @@ function renderShareChart({ animate = true } = {}) {
 
   const allHidden = order.length > 0 && visibleOrder.length === 0;
   const hasAnyData = peakVal > 0;
-  $('share-chart-empty').textContent = allHidden ? t('All members hidden') : (report.totalTokens > 0 && !hasAnyData ? t('No data yet') : t('No daily data for this month.'));
+  $('share-chart-empty').textContent = allHidden ? t('All members hidden') : (report.totalTokens > 0 && !hasAnyData ? t('No data yet') : t('No daily data for this range.'));
   $('share-chart-empty').hidden = !allHidden && hasAnyData;
 
   const trendMetaEl = $('share-trend-meta');
+  const rangeSpanText = report.startDate && report.endDate
+    ? (report.startDate === report.endDate ? report.startDate : `${report.startDate} ~ ${report.endDate}`)
+    : (report.rangeLabel || '');
   if (visibleOrder.length === 0) {
     trendMetaEl.textContent = '—';
     trendMetaEl.title = '';
-  } else if (isCurrentMonth) {
+  } else if (includesToday) {
     const todayShort = isCost ? money(visibleTodayVal) : compact(visibleTodayVal);
     const todayWithUnit = isCost ? money(visibleTodayVal) : `${compact(visibleTodayVal)} Tokens`;
-    const monthShort = isCost ? money(visibleMonthTotal) : compact(visibleMonthTotal);
+    const rangeShort = isCost ? money(visibleRangeTotal) : compact(visibleRangeTotal);
     if (isCum) {
       trendMetaEl.textContent = state.lang === 'zh'
-        ? `累计 ${monthShort} · 今日 ${todayShort}`
-        : `Cum. ${monthShort} · Today ${todayShort}`;
+        ? `累计 ${rangeShort} · 今日 ${todayShort}`
+        : `Cum. ${rangeShort} · Today ${todayShort}`;
     } else {
       trendMetaEl.textContent = state.lang === 'zh'
         ? `今日 ${todayWithUnit}`
         : `Today ${todayWithUnit}`;
     }
     trendMetaEl.title = state.lang === 'zh'
-      ? `今日（${todayStr}）：${exact(visibleTodayTokens)} tokens (${money(visibleTodayCost)}) · 本月可见累计：${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`
-      : `Today (${todayStr}): ${exact(visibleTodayTokens)} tokens (${money(visibleTodayCost)}) · Visible month total: ${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`;
+      ? `今日（${todayStr}）：${exact(visibleTodayTokens)} tokens (${money(visibleTodayCost)}) · ${report.rangeLabel}（${rangeSpanText}）可见累计：${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`
+      : `Today (${todayStr}): ${exact(visibleTodayTokens)} tokens (${money(visibleTodayCost)}) · ${report.rangeLabel} (${rangeSpanText}) visible total: ${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`;
   } else {
-    const monthWithUnit = isCost ? money(visibleMonthTotal) : `${compact(visibleMonthTotal)} Tokens`;
-    trendMetaEl.textContent = state.lang === 'zh'
-      ? `本月 ${monthWithUnit}`
-      : `Month ${monthWithUnit}`;
+    const rangeWithUnit = isCost ? money(visibleRangeTotal) : `${compact(visibleRangeTotal)} Tokens`;
+    trendMetaEl.textContent = `${report.rangeLabel} ${rangeWithUnit}`;
     trendMetaEl.title = state.lang === 'zh'
-      ? `${report.month} 可见累计：${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`
-      : `${report.month} visible total: ${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`;
+      ? `${report.rangeLabel}（${rangeSpanText}）可见累计：${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`
+      : `${report.rangeLabel} (${rangeSpanText}) visible total: ${exact(visibleMonthTokens)} tokens (${money(visibleMonthCost)})`;
   }
 
   $('share-chart-start').textContent = n > 0 ? monthDayLabel(rows[0].date) : '';
@@ -4240,7 +4669,7 @@ function inspectShareChart(index, clientX = null) {
   $('share-daily-chart').dataset.index = index;
 }
 
-function renderMonthlyShare({ pushHistory = false } = {}) {
+function renderMonthlyShare({ pushHistory = false, keepCurrentScope = false } = {}) {
   if (!state.data) return;
   if (state.tab !== 'share' || state.user !== 'all') {
     dirtyViews.share = true;
@@ -4253,14 +4682,23 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
       for (const u of state.data.users || []) state.shareSelectedUsers.add(u.id);
     }
   }
+  normalizeShareRangeForToday();
   const months = availableShareMonths();
-  if (!state.shareMonth || !months.includes(state.shareMonth)) state.shareMonth = months[0];
-  $('share-month').innerHTML = months.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
-  $('share-month').value = state.shareMonth;
+  const monthMode = isShareMonthRange(state.shareRange);
+  if (monthMode && !state.shareMonth) state.shareMonth = months[0];
+  const dropdownMonths = (monthMode && state.shareMonth && !months.includes(state.shareMonth))
+    ? [...months, state.shareMonth].sort().reverse()
+    : months;
+  const rangeOptionHtml = monthMode
+    ? ''
+    : `<option value="">${esc(shareRangeShortLabel(state.shareRange, ''))}</option>`;
+  $('share-month').innerHTML = rangeOptionHtml + dropdownMonths.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+  $('share-month').value = monthMode ? state.shareMonth : '';
   syncCustomSelect($('share-month'));
 
-  const { groups, accounts } = shareScopeOptions(state.shareMonth);
-  state.shareScope = resolveDefaultShareScope(state.shareMonth, { firstInit });
+  state.shareScope = resolveDefaultShareScope(state.shareRange, state.shareMonth, { firstInit, keepCurrentScope });
+  const activeAcctId = state.shareScope.startsWith('account:') ? state.shareScope.slice(8) : '';
+  const { groups, accounts } = shareScopeOptions(state.shareRange, state.shareMonth, { includeAccountId: activeAcctId });
   if (firstInit && !hasQueryClients && !hasSavedShareClient) syncClientForGroup(state.shareScope);
 
   const agyAccounts = [];
@@ -4322,7 +4760,7 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
   $('share-client').value = state.shareClient;
   syncCustomSelect($('share-client'));
 
-  const report = computeMonthlyShareReport(state.shareScope, state.shareMonth, state.shareClient);
+  const report = computeMonthlyShareReport(state.shareScope, { range: state.shareRange, month: state.shareMonth }, state.shareClient);
   latestMonthlyShare = report;
 
   applyShareProfile(report);
@@ -4342,15 +4780,30 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
       const tokText = compact(uSum.tokens);
       const costText = money(uSum.costUsd);
       const fullUsersTitle = uSum.users.map((u) => `${u.name}: ${exact(u.tokens)} tokens (${money(u.costUsd)})`).join(' · ');
+      const unattrPeriod = VALID_PERIODS.includes(report.rangeKind) ? report.rangeKind : 'lifetime';
       const userLinksHtml = uSum.users.map((u) => {
         const tip = state.lang === 'zh'
           ? `点击前往 ${u.name} 个人页「用量趋势 → 分组：账号」查看未归属：${exact(u.tokens)} tokens (${money(u.costUsd)})`
           : `Open ${u.name}'s Usage over time → Group: Account: ${exact(u.tokens)} tokens (${money(u.costUsd)})`;
-        return `<button type="button" class="share-unattr-link" data-unattr-user="${esc(u.id)}" data-unattr-month="${esc(report.month)}" title="${esc(tip)}"><span class="share-unattr-link-name">${esc(u.name)}</span> <span class="share-unattr-link-val">${esc(compact(u.tokens))}</span></button>`;
+        return `<button type="button" class="share-unattr-link" data-unattr-user="${esc(u.id)}" data-unattr-month="${esc(report.month)}" data-unattr-period="${esc(unattrPeriod)}" title="${esc(tip)}"><span class="share-unattr-link-name">${esc(u.name)}</span> <span class="share-unattr-link-val">${esc(compact(u.tokens))}</span></button>`;
       }).join('');
+      const rangePhraseZh = report.rangeKind === 'month'
+        ? '本月'
+        : report.isMonthRange
+          ? ` ${report.month} `
+          : report.rangeKind === 'lifetime'
+            ? '累计范围内'
+            : `${report.rangeLabel}内`;
+      const rangePhraseEn = report.rangeKind === 'month'
+        ? 'this month'
+        : report.isMonthRange
+          ? `in ${report.month}`
+          : report.rangeKind === 'lifetime'
+            ? 'across all time'
+            : `in the last ${report.rangeKind}`;
       const noteHtml = state.lang === 'zh'
-        ? `仅含启用账号追踪后的已归属用量；成员本月另有 <strong title="${esc(fullUsersTitle)}">${esc(tokText)}</strong> (${esc(costText)}) 追踪前未归属数据：<span class="share-unattr-links">${userLinksHtml}</span> — 点击成员前往个人页「用量趋势 → 分组：账号」查看「未归属」。`
-        : `Includes only attributed usage after account tracking started; members also have <strong title="${esc(fullUsersTitle)}">${esc(tokText)}</strong> (${esc(costText)}) pre-tracking unattributed usage this month: <span class="share-unattr-links">${userLinksHtml}</span> — click a member to open Usage over time → Group: Account.`;
+        ? `仅含启用账号追踪后的已归属用量；成员${rangePhraseZh}另有 <strong title="${esc(fullUsersTitle)}">${esc(tokText)}</strong> (${esc(costText)}) 追踪前未归属数据：<span class="share-unattr-links">${userLinksHtml}</span> — 点击成员前往个人页「用量趋势 → 分组：账号」查看「未归属」。`
+        : `Includes only attributed usage after account tracking started; members also have <strong title="${esc(fullUsersTitle)}">${esc(tokText)}</strong> (${esc(costText)}) pre-tracking unattributed usage ${rangePhraseEn}: <span class="share-unattr-links">${userLinksHtml}</span> — click a member to open Usage over time → Group: Account.`;
       unattrEl.innerHTML = `<svg aria-hidden="true" class="share-unattributed-note-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.25"/><path d="M8 7.2v3.6"/><circle cx="8" cy="4.9" r="0.6" fill="currentColor" stroke="none"/></svg><span class="share-unattributed-note-text">${noteHtml}</span>`;
       unattrEl.removeAttribute('title');
     } else {
@@ -4376,22 +4829,12 @@ function renderMonthlyShare({ pushHistory = false } = {}) {
 
   renderShareKpisAndBar(report);
 
-  const activeMembers = report.members.filter((m) => m.tokens > 0);
   const visualsEl = $('share-visuals');
   const wasVisualsHidden = visualsEl.hidden;
-  visualsEl.hidden = activeMembers.length === 0;
-  if (activeMembers.length > 0) {
-    renderShareChart();
-    renderShareDonut(report);
-    syncShareSegmentedIndicators(wasVisualsHidden);
-  } else {
-    state.shareSelectedCycleKey = '';
-    state.shareActiveBands = [];
-    state.shareActiveBandSeries = null;
-    if ($('share-show-cycles-wrap')) $('share-show-cycles-wrap').hidden = true;
-    if ($('share-quota-cycles')) { $('share-quota-cycles').hidden = true; $('share-quota-cycles').innerHTML = ''; }
-    hideShareChartTooltip();
-  }
+  visualsEl.hidden = false;
+  renderShareChart();
+  renderShareDonut(report);
+  syncShareSegmentedIndicators(wasVisualsHidden);
 
   $('share-list').innerHTML = report.members.map((m) => {
     const pct = (m.tokenShare * 100).toFixed(1);
@@ -4991,19 +5434,31 @@ function openQuotaMoreMenu(focusTarget = 'none') {
 function activateProfileQuotaAccount(accountId) {
   const isShareAccount = accountById.has(accountId);
   if (isShareAccount) {
-    const months = availableShareMonths();
-    let nextMonth = (state.shareMonth && months.includes(state.shareMonth)) ? state.shareMonth : months[0];
-    if (!activeAccountIdsForMonth(nextMonth).has(accountId)) {
+    let nextRange = '30d';
+    let nextMonth = '';
+    if (!activeAccountIdsForRange('30d', '').has(accountId)) {
       const latestMonth = latestActiveMonthForAccount(accountId);
-      if (latestMonth) nextMonth = latestMonth;
+      if (latestMonth) {
+        const curM = today().slice(0, 7);
+        const prevM = shift(curM + '-01', -1).slice(0, 7);
+        nextRange = latestMonth === curM ? 'month' : (latestMonth === prevM ? 'last-month' : 'custom-month');
+        nextMonth = latestMonth;
+      }
     }
     const nextScope = 'account:' + accountId;
-    if (state.tab === 'share' && state.user === 'all' && state.shareScope === nextScope && state.shareMonth === nextMonth) {
+    if (
+      state.tab === 'share'
+      && state.user === 'all'
+      && state.shareScope === nextScope
+      && state.shareRange === nextRange
+      && state.shareMonth === nextMonth
+    ) {
       return;
     }
     state.user = 'all';
     state.device = 'all';
     state.tab = 'share';
+    state.shareRange = nextRange;
     state.shareMonth = nextMonth;
     state.shareScope = nextScope;
     state.shareSelectedCycleKey = '';
@@ -6384,7 +6839,7 @@ function buildCompactQuotaChipTooltip(meta, badges, isShareAccount) {
   if (badges.some((b) => b.isStale)) {
     lines.push(t('Stale quota reading; usage may have changed since observation'));
   }
-  lines.push(t(isShareAccount ? 'Click to view Monthly Share' : 'Click to overlay 7d reset cycles on Usage chart'));
+  lines.push(t(isShareAccount ? 'Click to view Subscription usage' : 'Click to overlay 7d reset cycles on Usage chart'));
   return lines.join('\n');
 }
 
@@ -6902,16 +7357,18 @@ function renderControls({ includeNav = false, navImmediate = false, immediateAll
   lastUserForControls = state.user;
   const shareTabBtn = $('tab-share');
   if (shareTabBtn) shareTabBtn.hidden = state.user !== 'all';
+  const activeShareRange = VALID_SHARE_RANGES.includes(state.shareRange) ? state.shareRange : '';
   for (const [attribute, prop, value] of [
     ['tab', 'tab', state.tab],
     ['period', 'period', state.period],
     ['view', 'view', state.heatView],
     ['metric', 'metric', state.metric],
     ['share-metric', 'shareMetric', state.shareMetric],
-    ['share-curve', 'shareCurve', state.shareCurveMode]
+    ['share-curve', 'shareCurve', state.shareCurveMode],
+    ['share-range', 'shareRange', activeShareRange]
   ]) {
     document.querySelectorAll('[data-' + attribute + ']').forEach((button) => {
-      const active = button.dataset[prop] === value;
+      const active = Boolean(value) && button.dataset[prop] === value;
       button.classList.toggle('active', active);
       button.setAttribute(attribute === 'tab' ? 'aria-selected' : 'aria-pressed', active);
     });
@@ -7125,19 +7582,22 @@ document.addEventListener('click', (event) => {
     else openQuotaMoreMenu('none');
     return;
   }
-  const target = event.target.closest('[data-profile-quota-account],[data-unattr-user],[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-invert-selection,#share-deselect-all,#share-legend-hide-all,#share-legend-invert,#share-legend-reset,#legend-more,#legend-hide-all,#legend-invert,#legend-reset');
+  const target = event.target.closest('[data-profile-quota-account],[data-unattr-user],[data-user],[data-tab],[data-period],[data-view],[data-metric],[data-share-metric],[data-share-curve],[data-share-range],[data-share-scope],[data-share-series],[data-share-cycle],[data-usage-cycle],[data-day],[data-sort],[data-series],[data-share-user],#share-select-all,#share-invert-selection,#share-deselect-all,#share-legend-hide-all,#share-legend-invert,#share-legend-reset,#legend-more,#legend-hide-all,#legend-invert,#legend-reset');
   if (!target || target.disabled || !state.data) return;
   if (target.dataset.unattrUser !== undefined) {
     const uid = target.dataset.unattrUser;
     if (!uid || !userById.has(uid)) return;
+    const targetPeriod = (target.dataset.unattrPeriod || '').trim();
     const targetMonth = (target.dataset.unattrMonth || state.shareMonth || '').trim();
     const nowMonth = today().slice(0, 7);
     const prevMonth = shift(nowMonth + '-01', -1).slice(0, 7);
-    const nextPeriod = targetMonth === nowMonth
-      ? 'month'
-      : targetMonth === prevMonth
-        ? 'last-month'
-        : 'lifetime';
+    const nextPeriod = VALID_PERIODS.includes(targetPeriod)
+      ? targetPeriod
+      : (targetMonth === nowMonth
+        ? 'month'
+        : targetMonth === prevMonth
+          ? 'last-month'
+          : 'lifetime');
     closeAllPopovers({ restoreFocus: false });
     hideShareChartTooltip();
     state.user = uid;
@@ -7188,7 +7648,7 @@ document.addEventListener('click', (event) => {
     state.shareSelectedCycleKey = '';
     syncClientForGroup(state.shareScope);
     savePrefs();
-    renderMonthlyShare({ pushHistory: true });
+    renderMonthlyShare({ pushHistory: true, keepCurrentScope: true });
     return;
   }
   if (target.dataset.shareMetric !== undefined) {
@@ -7209,6 +7669,20 @@ document.addEventListener('click', (event) => {
     savePrefs();
     syncShareSegmentedIndicators(false);
     if (latestMonthlyShare) renderShareChart();
+    return;
+  }
+  if (target.dataset.shareRange !== undefined) {
+    const nextRange = target.dataset.shareRange;
+    if (!VALID_SHARE_RANGES.includes(nextRange)) return;
+    const curM = today().slice(0, 7);
+    const prevM = shift(curM + '-01', -1).slice(0, 7);
+    const nextMonth = nextRange === 'month' ? curM : (nextRange === 'last-month' ? prevM : '');
+    if (state.shareRange === nextRange && state.shareMonth === nextMonth) return;
+    state.shareRange = nextRange;
+    state.shareMonth = nextMonth;
+    state.shareSelectedCycleKey = '';
+    savePrefs();
+    renderMonthlyShare({ pushHistory: true, keepCurrentScope: true });
     return;
   }
   if (target.dataset.shareSeries !== undefined) {
@@ -7383,8 +7857,6 @@ document.addEventListener('click', (event) => {
     if (state.period === target.dataset.period) return;
     state.period = target.dataset.period;
     const nextDay = bounds()[1];
-    if (state.period === 'month') { state.shareMonth = today().slice(0, 7); dirtyViews.share = true; }
-    else if (state.period === 'last-month') { state.shareMonth = shift(today().slice(0, 7) + '-01', -1).slice(0, 7); dirtyViews.share = true; }
     savePrefs();
     syncUrl({ push: true });
     renderControls();
@@ -8035,13 +8507,18 @@ $('share-scope').addEventListener('change', (event) => {
   state.shareSelectedCycleKey = '';
   syncClientForGroup(state.shareScope);
   savePrefs();
-  renderMonthlyShare({ pushHistory: true });
+  renderMonthlyShare({ pushHistory: true, keepCurrentScope: true });
 });
 $('share-month').addEventListener('change', (event) => {
-  state.shareMonth = event.target.value;
+  const val = (event.target.value || '').trim();
+  if (!/^\d{4}-\d{2}$/.test(val)) return;
+  const curM = today().slice(0, 7);
+  const prevM = shift(curM + '-01', -1).slice(0, 7);
+  state.shareMonth = val;
+  state.shareRange = val === curM ? 'month' : (val === prevM ? 'last-month' : 'custom-month');
   state.shareSelectedCycleKey = '';
-  renderMonthlyShare({ pushHistory: true });
   savePrefs();
+  renderMonthlyShare({ pushHistory: true, keepCurrentScope: true });
 });
 $('share-client').addEventListener('change', (event) => {
   state.shareClient = event.target.value;
@@ -8077,13 +8554,19 @@ $('share-copy').addEventListener('click', async () => {
   const scopeTitle = isAcctMode && acctMeta
     ? `${r.scopeLabel} (${acctMeta})`
     : r.scopeLabel;
+  const periodTitleZh = r.isMonthRange
+    ? r.month
+    : `${r.rangeLabel}（${r.startDate} ~ ${r.endDate}）`;
+  const periodTitleEn = r.isMonthRange
+    ? r.month
+    : `${r.rangeLabel} (${r.startDate} ~ ${r.endDate})`;
   const header = isAcctMode
     ? (state.lang === 'zh'
-      ? `【${scopeTitle} · ${r.month} 月度用量占比】\n总计：${exact(r.totalTokens)} tokens（估算 ${money(r.totalCostUsd)}）`
-      : `[${scopeTitle} · ${r.month} Monthly Usage Share]\nTotal: ${exact(r.totalTokens)} tokens (${money(r.totalCostUsd)})`)
+      ? `【${scopeTitle} · ${periodTitleZh} 订阅用量占比】\n总计：${exact(r.totalTokens)} tokens（估算 ${money(r.totalCostUsd)}）`
+      : `[${scopeTitle} · ${periodTitleEn} Subscription Usage Share]\nTotal: ${exact(r.totalTokens)} tokens (${money(r.totalCostUsd)})`)
     : (state.lang === 'zh'
-      ? `【${r.scopeLabel} · ${r.month} 月度用量占比（${toolNote}）】\n总计：${exact(r.totalTokens)} tokens（估算 ${money(r.totalCostUsd)}）`
-      : `[${r.scopeLabel} · ${r.month} Monthly Usage Share (${toolNote})]\nTotal: ${exact(r.totalTokens)} tokens (${money(r.totalCostUsd)})`);
+      ? `【${r.scopeLabel} · ${periodTitleZh} 订阅用量占比（${toolNote}）】\n总计：${exact(r.totalTokens)} tokens（估算 ${money(r.totalCostUsd)}）`
+      : `[${r.scopeLabel} · ${periodTitleEn} Subscription Usage Share (${toolNote})]\nTotal: ${exact(r.totalTokens)} tokens (${money(r.totalCostUsd)})`);
   const lines = r.members.map((m) => `- ${m.name}: ${compact(m.tokens)} tokens (${(m.tokenShare * 100).toFixed(1)}%) | ${money(m.costUsd)} (${r.totalCostUsd > 0 ? (m.costShare * 100).toFixed(1) + '%' : '—'})`);
   try {
     await copyTextSafe([header, ...lines].join('\n'));
@@ -8207,6 +8690,9 @@ window.addEventListener('popstate', (event) => {
     state.provider = typeof src.provider === 'string' && src.provider ? src.provider : 'all';
     state.shareScope = typeof src.shareScope === 'string' ? src.shareScope : '';
     state.shareMonth = (typeof src.shareMonth === 'string' && /^\d{4}-\d{2}$/.test(src.shareMonth)) ? src.shareMonth : '';
+    state.shareRange = (VALID_SHARE_RANGES.includes(src.shareRange) || src.shareRange === 'custom-month')
+      ? src.shareRange
+      : (state.shareMonth ? 'custom-month' : '30d');
     state.shareClient = typeof src.shareClient === 'string' && src.shareClient ? src.shareClient : 'all';
     const restoredUsers = Array.isArray(src.shareSelectedUsers)
       ? src.shareSelectedUsers.filter((s) => typeof s === 'string' && s)

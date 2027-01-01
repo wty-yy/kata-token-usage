@@ -3540,7 +3540,7 @@ tbody tr:hover {
   white-space: nowrap;
 }
 
-/* Monthly share panel */
+/* Subscription usage panel */
 .share-panel {
   overflow: visible;
 }
@@ -4194,10 +4194,26 @@ tbody tr:hover {
 }
 
 .share-trend-controls {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.share-range-tabs {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.share-range-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.share-range-tabs button {
+  padding: 0 8px;
 }
 
 .share-donut-body {
@@ -5320,6 +5336,15 @@ footer > div {
 
   .share-subhead {
     padding: 10px 14px;
+  }
+
+  .share-trend-controls {
+    width: 100%;
+  }
+
+  .share-range-tabs {
+    width: 100%;
+    justify-content: space-between;
   }
 
   .share-donut-body {

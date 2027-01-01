@@ -76,7 +76,7 @@
       <div aria-label="数据视图" class="segmented section-tabs" role="tablist">
         <button aria-selected="true" class="active" data-i18n="Usage" data-tab="usage" id="tab-usage" role="tab" type="button">Usage</button>
         <button aria-selected="false" data-i18n="Models" data-tab="models" id="tab-models" role="tab" type="button">Models</button>
-        <button aria-selected="false" data-i18n="Monthly share" data-tab="share" id="tab-share" role="tab" type="button">Monthly share</button>
+        <button aria-selected="false" data-i18n="Subscription usage" data-tab="share" id="tab-share" role="tab" type="button">Subscription usage</button>
       </div>
       <div aria-label="用量时间范围" class="segmented range-tabs range-tabs-toolbar" role="group">
         <button data-i18n="Lifetime" data-period="lifetime" type="button">Lifetime</button>
@@ -300,13 +300,13 @@
       <div class="share-header">
         <div class="panel-heading-copy">
           <div class="heading-inline">
-            <h2 data-i18n="Monthly share">Monthly share</h2>
+            <h2 data-i18n="Subscription usage">Subscription usage</h2>
             <span class="heading-badges">
               <span class="meta-badge" hidden="" id="share-badge">AGY</span>
               <span class="plan-tag" hidden="" id="share-plan-badge"></span>
             </span>
           </div>
-          <p data-i18n="Compare monthly usage and cost share across family groups, shared accounts (AGY / Codex), or selected users." id="share-subtitle">Compare monthly usage and cost share across family groups, shared accounts (AGY / Codex), or selected users.</p>
+          <p data-i18n="Compare usage and cost share across family groups, shared accounts (AGY / Codex), or selected users." id="share-subtitle">Compare usage and cost share across family groups, shared accounts (AGY / Codex), or selected users.</p>
         </div>
         <div class="share-controls">
           <label class="share-control-label">
@@ -375,12 +375,19 @@
                 <button class="active" data-i18n="Daily" data-share-curve="daily" type="button">Daily</button>
                 <button data-i18n="Cumulative" data-share-curve="cumulative" type="button">Cumulative</button>
               </div>
+              <div aria-label="Subscription time range" class="segmented tiny share-range-tabs" role="group">
+                <button data-i18n="Lifetime" data-share-range="lifetime" type="button">Lifetime</button>
+                <button class="active" data-i18n="30d" data-share-range="30d" type="button">30d</button>
+                <button data-i18n="7d" data-share-range="7d" type="button">7d</button>
+                <button data-i18n="This month" data-share-range="month" type="button">This month</button>
+                <button data-i18n="Last month" data-share-range="last-month" type="button">Last month</button>
+              </div>
             </div>
           </div>
           <div class="chart-container share-chart-container">
-            <svg aria-label="Monthly daily trend chart" id="share-daily-chart" role="img" viewBox="0 0 700 240"></svg>
+            <svg aria-label="Subscription daily trend chart" id="share-daily-chart" role="img" viewBox="0 0 700 240"></svg>
             <div class="chart-tooltip" hidden="" id="share-chart-tooltip"></div>
-            <div class="chart-empty" data-i18n="No daily data for this month." hidden="" id="share-chart-empty">No daily data for this month.</div>
+            <div class="chart-empty" data-i18n="No daily data for this range." hidden="" id="share-chart-empty">No daily data for this range.</div>
           </div>
           <div class="chart-dates share-chart-dates">
             <span id="share-chart-start"></span>
@@ -413,7 +420,7 @@
           <tbody id="share-list"></tbody>
         </table>
       </div>
-      <div class="empty-state" data-i18n="No usage recorded for this selection and month." hidden="" id="share-empty">No usage recorded for this selection and month.</div>
+      <div class="empty-state" data-i18n="No usage recorded for this selection and range." hidden="" id="share-empty">No usage recorded for this selection and range.</div>
     </section>
 
     <section class="panel devices-panel">
