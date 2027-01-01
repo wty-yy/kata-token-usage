@@ -2461,28 +2461,49 @@ test('Codex scanner supports .jsonl.zst and archived_sessions, deduplicates copi
  const activeFile = path.join(sessDir, 'rollout-2026-12-28T10-00-00-0001.jsonl');
  fs.writeFileSync(activeFile, mkLines('2026-12-28T02:00:00Z', 'gpt-6.2-sol', 9000, 1000));
 
- // 2) Compressed .jsonl.zst in sessions/ (2026-12-20: 25,000 tokens)
- const sessZst = path.join(sessDir, 'rollout-2026-12-20T10-00-00-0002.jsonl.zst');
- fs.writeFileSync(sessZst, zlib.zstdCompressSync(Buffer.from(mkLines('2026-12-20T02:00:00Z', 'gpt-6.2-sol', 20000, 5000))));
-
  // 3) Archived .jsonl in archived_sessions/ (2026-12-18: 12,000 tokens)
  const archJsonl = path.join(archDir, 'rollout-2026-12-18T10-00-00-0003.jsonl');
  fs.writeFileSync(archJsonl, mkLines('2026-12-18T02:00:00Z', 'gpt-6.2-sol', 10000, 2000));
+
+ // Duplicate copy base .jsonl in sessions/ (used for both zstd-capable and zstd-missing fallback checks)
+ const dupContent = mkLines('2026-12-21T02:00:00Z', 'gpt-6.2-sol', 7000, 1000);
+ const dupSessJsonl = path.join(sessDir, 'rollout-2026-12-21T10-00-00-0005.jsonl');
+ const dupSessZst = path.join(sessDir, 'rollout-2026-12-21T10-00-00-0005.jsonl.zst');
+ fs.writeFileSync(dupSessJsonl, dupContent);
+ const tSame = (nowSec - 100);
+ fs.utimesSync(dupSessJsonl, tSame, tSame);
+
+ const env = makeIsolatedEnv(home);
+ const hasZstd = typeof zlib.zstdCompressSync === 'function' && typeof zlib.zstdDecompressSync === 'function';
+
+ if (!hasZstd) {
+  // Node 22.0-22.14 without built-in zstd: verify .jsonl + archived_sessions + v3->v4 migration + no-crash .zst skip
+  fs.writeFileSync(dupSessZst, Buffer.from('placeholder-zst-without-native-zstd'));
+  fs.utimesSync(dupSessZst, nowSec + 50, nowSec + 50);
+  const dailyFallback = qw.collectCodexAccountDaily({
+   homeDir: home, codexHome, stateDir, env, nowMs, timeZone: 'Asia/Shanghai'
+  });
+  assert.equal(dailyFallback.dailyByDate.get('2026-12-28')[acctKey].tokens, 10000);
+  assert.equal(dailyFallback.dailyByDate.get('2026-12-18')[acctKey].tokens, 12000);
+  assert.equal(dailyFallback.dailyByDate.get('2026-12-21')[acctKey].tokens, 8000, 'uncompressed .jsonl must still win when zstd is unavailable');
+  const diskCacheFallback = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  assert.equal(diskCacheFallback.version, 4);
+  assert.equal(diskCacheFallback.knownAccounts[legacyKey]?.hint, 'le***cy@example.com');
+  return;
+ }
+
+ // 2) Compressed .jsonl.zst in sessions/ (2026-12-20: 25,000 tokens)
+ const sessZst = path.join(sessDir, 'rollout-2026-12-20T10-00-00-0002.jsonl.zst');
+ fs.writeFileSync(sessZst, zlib.zstdCompressSync(Buffer.from(mkLines('2026-12-20T02:00:00Z', 'gpt-6.2-sol', 20000, 5000))));
 
  // 4) Archived .jsonl.zst with Pro Lite 7d-only quota window (2026-12-29: 30,000 tokens)
  const archZst = path.join(archDir, 'rollout-2026-12-29T10-00-00-0004.jsonl.zst');
  fs.writeFileSync(archZst, zlib.zstdCompressSync(Buffer.from(mkLines('2026-12-29T02:00:00Z', 'gpt-6.2-sol', 25000, 5000, rlProLite7d))));
 
  // 5) Duplicate copies: same-dir .jsonl + .jsonl.zst AND sessions/ + archived_sessions/ (must NOT double-count!)
- const dupContent = mkLines('2026-12-21T02:00:00Z', 'gpt-6.2-sol', 7000, 1000);
- const dupSessJsonl = path.join(sessDir, 'rollout-2026-12-21T10-00-00-0005.jsonl');
- const dupSessZst = path.join(sessDir, 'rollout-2026-12-21T10-00-00-0005.jsonl.zst');
  const dupArchZst = path.join(archDir, 'rollout-2026-12-21T10-00-00-0005.jsonl.zst');
- fs.writeFileSync(dupSessJsonl, dupContent);
  fs.writeFileSync(dupSessZst, zlib.zstdCompressSync(Buffer.from(dupContent)));
  fs.writeFileSync(dupArchZst, zlib.zstdCompressSync(Buffer.from(dupContent)));
- const tSame = (nowSec - 100);
- fs.utimesSync(dupSessJsonl, tSame, tSame);
  fs.utimesSync(dupSessZst, tSame, tSame);
  fs.utimesSync(dupArchZst, tSame, tSame);
 
@@ -2490,7 +2511,6 @@ test('Codex scanner supports .jsonl.zst and archived_sessions, deduplicates copi
  const corruptZst = path.join(archDir, 'rollout-2026-12-19T10-00-00-corrupt.jsonl.zst');
  fs.writeFileSync(corruptZst, Buffer.from('not-valid-zstd-bytes'));
 
- const env = makeIsolatedEnv(home);
  let zstdCalls = 0;
  let lastMaxOutputLength = 0;
  const spyZstd = (buf, opts) => {
@@ -2826,4 +2846,115 @@ test('Codex parser handles continuation tc#1, token_usage_record + paired token_
  assert.ok(win5h);
  assert.equal(win5h.tokens, 141784, 'quota window must credit leading TC + pending compaction TUR + paired turn TUR');
  assert.equal(win5h.pts.at(-1)[1], 220);
+});
+
+test('AGY flat idle and 100%-exhausted pools advance observedAtSec without flat point bloat, emit 4h freshness delta, and ignore log429 advancement', async (t) => {
+ const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'qw-agy-flat-obs-')));
+ const stateDir = path.join(home, 'state');
+ t.after(() => {
+  qw.resetMemoryCaches(stateDir);
+  agy.resetMemoryCaches(stateDir);
+  fs.rmSync(home, { recursive: true, force: true });
+ });
+
+ const email = 'flat.pool@example.com';
+ const acctKey = qw.agyAccountKey(email);
+ const oauthDir = path.join(home, '.gemini', 'antigravity-cli');
+ const logDir = path.join(oauthDir, 'log');
+ fs.mkdirSync(logDir, { recursive: true });
+ fs.writeFileSync(path.join(oauthDir, 'antigravity-oauth-token'), JSON.stringify({
+  token: { access_token: 'tok-flat-test', refresh_token: 'ref-flat-test', expiry: '2026-12-26T00:00:00Z' },
+  id_token_email: email
+ }));
+
+ const start7dSec = Math.floor(Date.UTC(2026, 11, 25, 0, 0, 0) / 1000);
+ const reset7dSec = start7dSec + 7 * 86400;
+ // Start at dt = 1h inside the 7d window (bucket 0 of 4h freshness window)
+ const t0Sec = start7dSec + 3600;
+ const env = makeIsolatedEnv(home);
+
+ const mockOauthMod = {
+  _officialOAuthClient: () => ({ clientId: 'cid', clientSecret: 'csec' }),
+  async fetchRemoteSnapshot(account) {
+   return {
+    accountEmail: account.accountEmail,
+    accountPlan: 'Google AI Ultra 20x',
+    windows: [
+     // Idle non-zero flat pool (u=27, rem=97.3%)
+     { kind: 'weekly', name: 'Claude/GPT Weekly', remainingFraction: 0.973, resetTime: new Date(reset7dSec * 1000).toISOString() },
+     // Exhausted 100% pool (u=1000, rem=0%)
+     { kind: 'weekly', name: 'Gemini Weekly', remainingFraction: 0, resetTime: new Date(reset7dSec * 1000).toISOString() }
+    ]
+   };
+  }
+ };
+ const nullProbeMod = { async probe() { return null; } };
+
+ // Tick 1 (t0 = start + 1h): initial observation recorded
+ const acked = new Map();
+ const p1 = await qw.collectQuotaWindowsPayload({
+  homeDir: home, stateDir, env, platform: 'linux', timeZone: 'Asia/Shanghai',
+  nowMs: t0Sec * 1000, oauthMod: mockOauthMod, probeMod: nullProbeMod, collectWindowHashes: acked
+ });
+ assert.ok(p1);
+ const cl1 = p1.windows.find((w) => w.accountKey === acctKey && w.pool === 'claude_gpt' && w.kind === '7d');
+ const gem1 = p1.windows.find((w) => w.accountKey === acctKey && w.pool === 'gemini' && w.kind === '7d');
+ assert.equal(cl1.observedAtSec, t0Sec);
+ assert.equal(gem1.observedAtSec, t0Sec);
+ assert.deepEqual(cl1.pts, [[60, 27]]);
+ assert.deepEqual(gem1.pts, [[60, 1000]]);
+
+ // Tick 2 (t1 = start + 2h, still inside same 4h bucket): observedAtSec advances on disk, curve stays 1 point, delta returns null (idle heartbeat preserved)
+ const t1Sec = t0Sec + 3600;
+ const p2 = await qw.collectQuotaWindowsPayload({
+  homeDir: home, stateDir, env, platform: 'linux', timeZone: 'Asia/Shanghai',
+  nowMs: t1Sec * 1000, oauthMod: mockOauthMod, probeMod: nullProbeMod, ackedWindowHashes: acked
+ });
+ assert.equal(p2, null, 'same 4h freshness bucket must preserve idle heartbeat');
+ const stateAfterT1 = JSON.parse(fs.readFileSync(path.join(stateDir, 'quota-windows-state.json'), 'utf8'));
+ const clState1 = stateAfterT1.windows.find((w) => w.pool === 'claude_gpt' && w.kind === '7d');
+ const gemState1 = stateAfterT1.windows.find((w) => w.pool === 'gemini' && w.kind === '7d');
+ assert.equal(clState1.observedAtSec, t1Sec, 'flat idle pool must advance observedAtSec locally');
+ assert.equal(gemState1.observedAtSec, t1Sec, '100%-exhausted pool must advance observedAtSec locally');
+ assert.deepEqual(clState1.pts, [[60, 27]], 'no redundant flat curve points appended');
+ assert.deepEqual(gemState1.pts, [[60, 1000]], 'no redundant exhausted curve points appended');
+ assert.equal(clState1.pendingFlatDtMin, 120);
+
+ // Tick 3 (t2 = start + 5h, crosses 4h freshness bucket): emits freshness delta with updated observedAtSec and still 1 point!
+ const t2Sec = start7dSec + 5 * 3600;
+ const acked3 = new Map(acked);
+ const p3 = await qw.collectQuotaWindowsPayload({
+  homeDir: home, stateDir, env, platform: 'linux', timeZone: 'Asia/Shanghai',
+  nowMs: t2Sec * 1000, oauthMod: mockOauthMod, probeMod: nullProbeMod,
+  ackedWindowHashes: acked, collectWindowHashes: acked3
+ });
+ assert.ok(p3, 'crossing 4h freshness bucket must emit delta so server last_observed_sec stays fresh');
+ assert.equal(p3.windows.length, 2);
+ const cl3 = p3.windows.find((w) => w.pool === 'claude_gpt' && w.kind === '7d');
+ const gem3 = p3.windows.find((w) => w.pool === 'gemini' && w.kind === '7d');
+ assert.equal(cl3.observedAtSec, t2Sec);
+ assert.equal(gem3.observedAtSec, t2Sec);
+ assert.deepEqual(cl3.pts, [[60, 27]]);
+ assert.deepEqual(gem3.pts, [[60, 1000]]);
+
+ // Tick 4 (t3 = start + 7h): a newer log429 anchor on the exhausted Gemini 7d pool must NOT falsely advance observedAtSec
+ const t3Sec = start7dSec + 7 * 3600;
+ const logTs = new Date(t3Sec * 1000);
+ const pad2 = (n) => String(n).padStart(2, '0');
+ const glogTs = `${pad2(logTs.getUTCMonth() + 1)}${pad2(logTs.getUTCDate())} ${pad2(logTs.getUTCHours())}:${pad2(logTs.getUTCMinutes())}:${pad2(logTs.getUTCSeconds())}.000`;
+ const logFile = path.join(logDir, 'cli-20261225_070000.log');
+ const remainH = Math.round((reset7dSec - t3Sec) / 3600);
+ fs.writeFileSync(logFile, [
+  `I${glogTs} 1 auth.go:1] applyAuthResult: email=${email}`,
+  `E${glogTs} 1 err.go:1] transport error (ResourceExhausted, HTTP 429): Gemini model quota reached. Resets in ${remainH}h0m0s.`
+ ].join('\n') + '\n');
+ qw.resetMemoryCaches(stateDir);
+ await qw.collectQuotaWindowsPayload({
+  homeDir: home, stateDir, env: { ...env, TZ: 'UTC' }, platform: 'linux', timeZone: 'UTC',
+  nowMs: t3Sec * 1000, skipLiveProbes: true
+ });
+ const stateAfterLog = JSON.parse(fs.readFileSync(path.join(stateDir, 'quota-windows-state.json'), 'utf8'));
+ assert.equal(stateAfterLog.log429Cache[fs.realpathSync(logFile)]?.anchors?.length, 1, 'sanity check: log429 anchor was parsed');
+ const gemAfterLog = stateAfterLog.windows.find((w) => w.pool === 'gemini' && w.kind === '7d');
+ assert.equal(gemAfterLog.observedAtSec, t2Sec, 'log429 anchor must NOT falsely advance observedAtSec on an already-exhausted pool');
 });

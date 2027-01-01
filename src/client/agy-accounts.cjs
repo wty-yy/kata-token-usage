@@ -32,8 +32,9 @@ const AUTH_WATCH_INTERVAL_MS = 30_000;
 const SOURCE_REDISCOVER_INTERVAL_MS = 5 * 60 * 1000;
 const SCAN_MEMO_TTL_MS = 15_000;
 const DEFAULT_TIME_ZONE = 'Asia/Shanghai';
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const TIMELINE_VERSION = 1;
+const TRAJECTORY_SOURCE_CLI_RE = /(?:^|_)CLI(?:_|$)/i;
 const MAX_DATE_BUCKET_ENTRIES = 8192;
 const DESKTOP_HUB_FILE_RE = /^hub_(\d+)\.json$/;
 const DESKTOP_HUB_CSRF_RE = /^[a-f0-9-]{32,}$/i;
@@ -1214,7 +1215,7 @@ function parseGenMetadataRow(bytes, options = {}) {
     responseId,
     modelId: modelId || 'unknown',
     rootCascadeId,
-    isCli: trajectorySource ? trajectorySource.includes('CLI') : defaultIsCli,
+    isCli: trajectorySource ? TRAJECTORY_SOURCE_CLI_RE.test(trajectorySource) : defaultIsCli,
     linkedSteps,
     lastStepIndex,
     genTsMs,
@@ -1661,9 +1662,16 @@ function loadOrCreateCache(stateDir, mem) {
     return { cache: mem.cache, modelIndex: mem.modelIndex, cacheFile };
   }
   let cache = diskStamp ? readJsonSafe(cacheFile, null) : null;
-  if (!cache || cache.version !== CACHE_VERSION || !Array.isArray(cache.models)
+  let upgraded = false;
+  if (cache && cache.version === 2 && Array.isArray(cache.models)
+    && cache.logs && cache.dbs && cache.ide) {
+    // v2 -> v3: invalidate cached .db entries so CASCADE_CLIENT desktop rows re-parse with isCli=0.
+    cache = { version: CACHE_VERSION, models: cache.models, logs: cache.logs, dbs: {}, ide: cache.ide };
+    upgraded = true;
+  } else if (!cache || cache.version !== CACHE_VERSION || !Array.isArray(cache.models)
     || !cache.logs || !cache.dbs || !cache.ide) {
     cache = { version: CACHE_VERSION, models: [], logs: {}, dbs: {}, ide: {} };
+    if (diskStamp) upgraded = true;
   }
   const modelIndex = new Map();
   for (let i = 0; i < cache.models.length; i += 1) {
@@ -1672,7 +1680,7 @@ function loadOrCreateCache(stateDir, mem) {
   mem.cache = cache;
   mem.modelIndex = modelIndex;
   mem.cacheFileStamp = diskStamp;
-  mem.cacheDirtyOnDisk = false;
+  mem.cacheDirtyOnDisk = upgraded;
   mem.cacheGen += 1;
   return { cache, modelIndex, cacheFile };
 }

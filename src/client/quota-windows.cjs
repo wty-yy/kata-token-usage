@@ -67,6 +67,8 @@ const CODEX_MAX_ZST_DECOMPRESSED_BYTES = 160 * 1024 * 1024;
 const CODEX_CACHE_VERSION = 4;
 const CODEX_RECENT_TUR_RIDS_CAP = 64;
 const AGY_STATE_VERSION = 1;
+const AGY_OBS_FRESHNESS_BUCKET_5H_SEC = 2 * 3600;
+const AGY_OBS_FRESHNESS_BUCKET_7D_SEC = 4 * 3600;
 const MEMO_TTL_MS = 60_000;
 const OAUTH_TIMEOUT_MS = 20_000;
 const ROUTE_ATTEMPT_TIMEOUT_MS = 3500;
@@ -2859,6 +2861,10 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
       return true;
     }
 
+    if (obs.source !== 'log429' && obsSec > existingObsSec) {
+      target.observedAtSec = obsSec;
+      dirty = true;
+    }
     if (dtMin > lastPt[0] && (target.pendingFlatDtMin === null || dtMin > target.pendingFlatDtMin)) {
       target.pendingFlatDtMin = dtMin;
       dirty = true;
@@ -2882,7 +2888,7 @@ function mergeAgyObservationIntoState(state, obs, nowSec, cutoffSec) {
     target.pts = normalized;
     target.observedAtSec = Math.max(existingObsSec, obsSec);
     dirty = true;
-  } else if (obsSec > existingObsSec && incomingPrio > existingPrio) {
+  } else if (obsSec > existingObsSec && (incomingPrio > existingPrio || obs.source !== 'log429')) {
     target.observedAtSec = obsSec;
     dirty = true;
   }
@@ -4341,6 +4347,14 @@ function hashWindowEntry(w, accountHint = '', accountPlan = '') {
     w.refillAtSec || 0
   ];
   if (accountPlan && accountPlan !== w.plan) fields.push(accountPlan);
+  if (w.provider === 'antigravity' && w.source !== 'log429') {
+    const obsSec = Math.floor(Number(w.observedAtSec) || 0);
+    const startSec = Math.floor(Number(w.startSec) || 0);
+    const bucketSec = w.kind === '5h' ? AGY_OBS_FRESHNESS_BUCKET_5H_SEC : AGY_OBS_FRESHNESS_BUCKET_7D_SEC;
+    if (obsSec > startSec && bucketSec > 0) {
+      fields.push(Math.floor((obsSec - startSec) / bucketSec));
+    }
+  }
   return crypto.createHash('sha256').update(JSON.stringify(fields)).digest('base64url').slice(0, 16);
 }
 

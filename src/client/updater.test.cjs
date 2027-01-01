@@ -1032,11 +1032,11 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & proxy env vars an
   assert.equal(probeRes.status, 'updated');
  }
  assert.deepEqual(seenTestArgs, [
-  ['20.9.0', ['--test', 'ok.test.cjs']],
+  ['20.9.0', ['--test', '--test-reporter=tap', 'ok.test.cjs']],
   ['18.18.0', ['--test', 'ok.test.cjs']],
-  ['18.19.0', ['--test', '--test-concurrency=1', 'ok.test.cjs']],
-  ['20.10.0', ['--test', '--test-concurrency=1', 'ok.test.cjs']],
-  ['22.22.2', ['--test', '--test-concurrency=1', 'ok.test.cjs']]
+  ['18.19.0', ['--test', '--test-reporter=tap', '--test-concurrency=1', 'ok.test.cjs']],
+  ['20.10.0', ['--test', '--test-reporter=tap', '--test-concurrency=1', 'ok.test.cjs']],
+  ['22.22.2', ['--test', '--test-reporter=tap', '--test-concurrency=1', 'ok.test.cjs']]
  ]);
 
  const realAgy = fs.readFileSync(path.join(__dirname, 'agy-accounts.cjs'), 'utf8');
@@ -1131,4 +1131,91 @@ test('staged test runner scrubs live TOKEN_MONITOR_* secrets & proxy env vars an
  assert.match(failRes.detail || '', /not ok 1 - early failure diagnostic check/);
  assert.match(failRes.detail || '', /UNIQUE_EARLY_FAILURE_MARKER_9876/);
  assert.match(failRes.detail || '', /# fail 1/);
+});
+
+test('staged test runner forces TAP reporter on Node 18.19+/20+/24+ and parses both TAP and Node 24+ spec summaries', () => {
+ assert.equal(updater.supportsTestReporterFlag('v18.18.0'), false);
+ assert.equal(updater.supportsTestReporterFlag('v18.19.0'), true);
+ assert.equal(updater.supportsTestReporterFlag('v19.9.0'), false);
+ assert.equal(updater.supportsTestReporterFlag('v20.0.0'), true);
+ assert.equal(updater.supportsTestReporterFlag('v22.22.2'), true);
+ assert.equal(updater.supportsTestReporterFlag('v24.19.0'), true);
+ assert.equal(updater.supportsTestReporterFlag('v26.8.2'), true);
+ assert.equal(updater.supportsTestReporterFlag(''), false);
+
+ // Capture exact argv passed to spawnSyncFn across Node versions
+ const captured = [];
+ const fakeSpawn = (_exec, args) => {
+  captured.push(args);
+  return { status: 0, stdout: '', stderr: '' };
+ };
+ const res24 = updater.runStagedVerification({
+  root: '/tmp/fake-root',
+  stagingDir: '/tmp/fake-stage',
+  sortedNames: ['run.cjs', 'a.test.cjs', 'b.test.cjs'],
+  nodeVersion: 'v24.19.0',
+  env: {},
+  spawnSyncFn: fakeSpawn
+ });
+ assert.equal(res24.ok, true);
+ assert.deepEqual(captured.at(-1), ['--test', '--test-reporter=tap', '--test-concurrency=1', 'a.test.cjs', 'b.test.cjs']);
+
+ captured.length = 0;
+ const res20Early = updater.runStagedVerification({
+  root: '/tmp/fake-root',
+  stagingDir: '/tmp/fake-stage',
+  sortedNames: ['a.test.cjs'],
+  nodeVersion: 'v20.5.0',
+  env: {},
+  spawnSyncFn: fakeSpawn
+ });
+ assert.equal(res20Early.ok, true);
+ assert.deepEqual(captured.at(-1), ['--test', '--test-reporter=tap', 'a.test.cjs']);
+
+ captured.length = 0;
+ const res18Old = updater.runStagedVerification({
+  root: '/tmp/fake-root',
+  stagingDir: '/tmp/fake-stage',
+  sortedNames: ['a.test.cjs'],
+  nodeVersion: 'v18.18.0',
+  env: {},
+  spawnSyncFn: fakeSpawn
+ });
+ assert.equal(res18Old.ok, true);
+ assert.deepEqual(captured.at(-1), ['--test', 'a.test.cjs']);
+
+ // extractStagedTestFailureDetail preserves early failure + summary for BOTH TAP and Node 24+ spec outputs
+ const tapOut = [
+  'TAP version 13',
+  'not ok 1 - early failure tap',
+  '  ---',
+  '  failureType: testCodeFailure',
+  '  error: TAP_UNIQUE_ERR_1234',
+  '  ...',
+  ...Array.from({ length: 40 }, (_, i) => `ok ${i + 2} - filler test ${i} ${'x'.repeat(30)}`),
+  '1..41',
+  '# tests 41',
+  '# pass 40',
+  '# fail 1'
+ ].join('\n');
+ const tapExtracted = updater.extractStagedTestFailureDetail(tapOut, 400);
+ assert.match(tapExtracted, /not ok 1 - early failure tap/);
+ assert.match(tapExtracted, /TAP_UNIQUE_ERR_1234/);
+ assert.match(tapExtracted, /# fail 1/);
+
+ const specOut = [
+  '✖ early failure spec (1.23ms)',
+  '  AssertionError [ERR_ASSERTION]: SPEC_UNIQUE_ERR_5678',
+  '    at TestContext.<anonymous> (test.cjs:5:10)',
+  ...Array.from({ length: 40 }, (_, i) => `✔ filler passing test ${i} ${'y'.repeat(30)} (0.5ms)`),
+  'ℹ tests 41',
+  'ℹ suites 0',
+  'ℹ pass 40',
+  'ℹ fail 1',
+  'ℹ duration_ms 123.4'
+ ].join('\n');
+ const specExtracted = updater.extractStagedTestFailureDetail(specOut, 400);
+ assert.match(specExtracted, /✖ early failure spec/);
+ assert.match(specExtracted, /SPEC_UNIQUE_ERR_5678/);
+ assert.match(specExtracted, /ℹ fail 1/);
 });

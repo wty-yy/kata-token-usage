@@ -680,7 +680,7 @@ function extractStagedTestFailureDetail(combined, maxChars = DEFAULT_TEST_DETAIL
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (/^1\.\.\d+\s*$/.test(line) || /^# (?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/.test(line)) {
+    if (/^1\.\.\d+\s*$/.test(line) || /^(?:#|ℹ)\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/.test(line)) {
       summaryLines.push(line);
       continue;
     }
@@ -743,6 +743,15 @@ function extractStagedTestFailureDetail(combined, maxChars = DEFAULT_TEST_DETAIL
   return `${failures.slice(0, budget).trimEnd()}${sep}${summary}`;
 }
 
+function supportsTestReporterFlag(nodeVersion = process.versions.node) {
+  const match = String(nodeVersion || '').trim().match(/^v?(\d+)\.(\d+)/);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (!Number.isInteger(major) || !Number.isInteger(minor)) return false;
+  return major >= 20 || (major === 18 && minor >= 19);
+}
+
 function supportsTestConcurrencyFlag(nodeVersion = process.versions.node) {
   const match = String(nodeVersion || '').trim().match(/^v?(\d+)\.(\d+)/);
   if (!match) return false;
@@ -783,6 +792,9 @@ function runStagedVerification({
   const stagedTestFiles = sortedNames.filter((name) => name.endsWith('.test.cjs'));
   if (stagedTestFiles.length > 0) {
     const testArgs = ['--test'];
+    if (supportsTestReporterFlag(nodeVersion)) {
+      testArgs.push('--test-reporter=tap');
+    }
     if (supportsTestConcurrencyFlag(nodeVersion)) {
       testArgs.push('--test-concurrency=1');
     }
@@ -1131,7 +1143,9 @@ module.exports = {
   validateUpdatePayload,
   buildStagedChildEnv,
   extractStagedTestFailureDetail,
+  supportsTestReporterFlag,
   supportsTestConcurrencyFlag,
+  runStagedVerification,
   checkBootHealthAndRollback,
   markUpdateHealthy,
   maybeUpdate,

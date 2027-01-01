@@ -246,7 +246,8 @@ test('Lossless v2 cache round-trip, WAL stamp detection, and SQLite error non-po
  assert.equal(first.daily[0].accounts[key].tokens, 5000);
  const cacheFile = path.join(stateDir, 'agy-account-cache.json');
  const rawCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
- assert.equal(rawCache.version, 2);
+ assert.equal(rawCache.version, agy.CACHE_VERSION);
+ assert.equal(agy.CACHE_VERSION, 3);
  assert.deepEqual(rawCache.models, ['gemini-4-neon']);
  assert.equal(rawCache.dbs[subDbPath].rootId, convId, 'rootCascadeId must be hoisted per DB');
  assert.equal(rawCache.dbs[mainDbPath].records[0][0].length, 10, 'respId must be hashed to 10-char base64url');
@@ -506,7 +507,7 @@ test('auto-upgrades legacy ***-domain hints in timeline and log cache without so
  }));
  const cacheFile = path.join(stateDir, 'agy-account-cache.json');
  fs.writeFileSync(cacheFile, JSON.stringify({
-  version: 2,
+  version: agy.CACHE_VERSION,
   models: [],
   logs: {
    [logFile]: {
@@ -1505,6 +1506,7 @@ test('startAuthWatcher detects live Desktop Hub account switches on ticks with s
  let activeProbes = 0;
  let maxConcurrentProbes = 0;
  let totalProbes = 0;
+ let completedProbes = 0;
  const sfWatcher = agy.startAuthWatcher({
   homeDir: home,
   stateDir: sfStateDir,
@@ -1517,13 +1519,14 @@ test('startAuthWatcher detects live Desktop Hub account switches on ticks with s
    if (activeProbes > maxConcurrentProbes) maxConcurrentProbes = activeProbes;
    await new Promise((r) => setTimeout(r, 60));
    activeProbes -= 1;
+   completedProbes += 1;
    return { email: firstHubEmail };
   }
  });
  t.after(() => sfWatcher.stop());
- const completedTwoProbes = await waitFor(() => totalProbes >= 2 && activeProbes === 0, 5000);
+ const completedTwoProbes = await waitFor(() => completedProbes >= 2, 5000);
  sfWatcher.stop();
- assert.equal(completedTwoProbes, true, `expected >= 2 sequential probes within 5s, got ${totalProbes}`);
+ assert.equal(completedTwoProbes, true, `expected >= 2 completed sequential probes within 5s, got completed=${completedProbes} started=${totalProbes}`);
  assert.equal(maxConcurrentProbes, 1, 'hub probe must enforce single-flight non-overlapping guard');
 
  // disableDesktopHubProbe: true skips hub probing entirely.
@@ -1576,13 +1579,15 @@ test('scans Antigravity 2.x Desktop/Remote-SSH .db conversations with defaultIsC
  const convDesktop = 'aaaaaaaa-1111-4111-8111-111111111111';
  const convVariant = 'bbbbbbbb-2222-4222-8222-222222222222';
 
- createConvDb(path.join(desktopConvDir, `${convDesktop}.db`), [[1, tPreSec], [2, tPostSec], [3, tPostSec + 30]], [
+ createConvDb(path.join(desktopConvDir, `${convDesktop}.db`), [[1, tPreSec], [2, tPostSec], [3, tPostSec + 30], [4, tPostSec + 45]], [
   // Pre-tracking desktop generation (empty trajectory_source -> unattributed, NOT misattributed to newer account)
   { stepIndex: 1, responseId: 'resp-pre-1', modelId: 'gemini-4-neon', input: 1000, output: 200, cacheRead: 8800, cacheWrite: 0, source: '' },
   // Post-tracking desktop generation (empty trajectory_source -> defaultIsCli=false -> attributed via matchIdeTimeline)
   { stepIndex: 2, responseId: 'resp-post-1', modelId: 'gemini-4-neon', input: 2000, output: 400, cacheRead: 17600, cacheWrite: 0, source: '' },
   // Explicit CLI source inside desktop dir remains isCli=1 (unattributed when no CLI log matches)
-  { stepIndex: 3, responseId: 'resp-explicit-cli', modelId: 'gemini-4-carbon', input: 500, output: 100, cacheRead: 4400, cacheWrite: 0, source: 'CORTEX_TRAJECTORY_SOURCE_CLI' }
+  { stepIndex: 3, responseId: 'resp-explicit-cli', modelId: 'gemini-4-carbon', input: 500, output: 100, cacheRead: 4400, cacheWrite: 0, source: 'CORTEX_TRAJECTORY_SOURCE_CLI' },
+  // Desktop IDE CASCADE_CLIENT contains substring "CLI" in "CLIENT" — must NOT be misclassified as isCli=1!
+  { stepIndex: 4, responseId: 'resp-cascade-client', modelId: 'gemini-4-carbon', input: 1500, output: 500, cacheRead: 5000, cacheWrite: 0, source: 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT' }
  ]);
 
  createConvDb(path.join(ideVariantConvDir, `${convVariant}.db`), [[1, tPostSec + 60]], [
@@ -1595,12 +1600,30 @@ test('scans Antigravity 2.x Desktop/Remote-SSH .db conversations with defaultIsC
   JSON.stringify({ responseId: 'resp-cache-only', modelId: 'gemini-4-neon', input: 1000, output: 200, cacheRead: 800, cacheWrite: 0, timestamp: new Date((tPostSec + 120) * 1000).toISOString() })
  ].join('\n'));
 
+ // Seed a legacy v2 cache with poisoned isCli=1 for CASCADE_CLIENT + a preserved CLI log entry; v2->v3 must re-parse .db entries
+ const desktopDbPath = fs.realpathSync(path.join(desktopConvDir, `${convDesktop}.db`));
+ const desktopStamp = agy.databaseStamp(desktopDbPath);
+ const cacheFile = path.join(stateDir, 'agy-account-cache.json');
+ fs.writeFileSync(cacheFile, JSON.stringify({
+  version: 2,
+  models: ['gemini-4-carbon'],
+  logs: { '/stale/v2-log': { mtimeMs: 1, size: 1, windows: [], accounts: {} } },
+  dbs: {
+   [desktopDbPath]: {
+    stamp: desktopStamp,
+    rootId: '',
+    records: [[agy.compactRespId('resp-cascade-client'), tPostSec + 45, 0, 1, 1500, 500, 5000, 0]]
+   }
+  },
+  ide: {}
+ }));
+
  const ingestPayload = {
   deviceId: 'remote-ssh-dev',
   history: {
    daily: [
     { date: '2026-12-29', tokens: 10000, cost: 0.1, perClient: { antigravity: { tokens: 10000, cost: 0.1 } }, perModel: { 'gemini-4-neon': { tokens: 10000, cost: 0.1 } } },
-    { date: '2026-12-31', tokens: 37000, cost: 0.37, perClient: { antigravity: { tokens: 37000, cost: 0.37 } }, perModel: { 'gemini-4-neon': { tokens: 22000, cost: 0.22 }, 'gemini-4-carbon': { tokens: 5000, cost: 0.05 }, 'gemini-4-helium': { tokens: 10000, cost: 0.10 } } }
+    { date: '2026-12-31', tokens: 44000, cost: 0.44, perClient: { antigravity: { tokens: 44000, cost: 0.44 } }, perModel: { 'gemini-4-neon': { tokens: 22000, cost: 0.22 }, 'gemini-4-carbon': { tokens: 12000, cost: 0.12 }, 'gemini-4-helium': { tokens: 10000, cost: 0.10 } } }
    ]
   }
  };
@@ -1614,6 +1637,14 @@ test('scans Antigravity 2.x Desktop/Remote-SSH .db conversations with defaultIsC
   nowMs: tPostSec * 1000 + 300_000
  });
 
+ const upgradedCache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+ assert.equal(upgradedCache.version, 3, 'v2 cache must upgrade to v3 and invalidate poisoned .db entries');
+ const parsedDbRecs = upgradedCache.dbs[desktopDbPath]?.records || [];
+ const cascadeRec = parsedDbRecs.find((r) => r[0] === agy.compactRespId('resp-cascade-client'));
+ const cliRec = parsedDbRecs.find((r) => r[0] === agy.compactRespId('resp-explicit-cli'));
+ assert.equal(cascadeRec?.[3], 0, 'CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT must parse with isCli=0');
+ assert.equal(cliRec?.[3], 1, 'CORTEX_TRAJECTORY_SOURCE_CLI must parse with isCli=1');
+
  const dec29 = out.daily.find((d) => d.date === '2026-12-29');
  assert.ok(dec29);
  assert.equal(dec29.accounts.unattributed.tokens, 10000);
@@ -1621,8 +1652,8 @@ test('scans Antigravity 2.x Desktop/Remote-SSH .db conversations with defaultIsC
 
  const dec31 = out.daily.find((d) => d.date === '2026-12-31');
  assert.ok(dec31);
- // 20000 (resp-post-1, deduped!) + 10000 (resp-variant-1) + 2000 (resp-cache-only) = 32000
- assert.equal(dec31.accounts[acctKey].tokens, 32000);
+ // 20000 (resp-post-1, deduped!) + 7000 (resp-cascade-client!) + 10000 (resp-variant-1) + 2000 (resp-cache-only) = 39000
+ assert.equal(dec31.accounts[acctKey].tokens, 39000);
  // Explicit CLI source with no CLI log stays unattributed (5000)
  assert.equal(dec31.accounts.unattributed.tokens, 5000);
 
@@ -1630,6 +1661,6 @@ test('scans Antigravity 2.x Desktop/Remote-SSH .db conversations with defaultIsC
  const gens = agy.getCachedGenerations({ stateDir, env: {}, minTsSec: tPostSec - 10, maxTsSec: tPostSec + 300 });
  const acctGenTokens = gens.filter((g) => g.accountKey === acctKey).reduce((s, g) => s + g.tokens, 0);
  const unattrGenTokens = gens.filter((g) => g.accountKey === 'unattributed').reduce((s, g) => s + g.tokens, 0);
- assert.equal(acctGenTokens, 32000);
+ assert.equal(acctGenTokens, 39000);
  assert.equal(unattrGenTokens, 5000);
 });
